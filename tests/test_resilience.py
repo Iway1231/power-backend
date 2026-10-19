@@ -41,11 +41,14 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
 
     calls = []
 
-    async def fake_to_thread(function, *args):
-        calls.append((function, args))
-        return function(*args)
+    loop = asyncio.get_running_loop()
+    original_run_in_executor = loop.run_in_executor
 
-    monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
+    def tracking_run_in_executor(executor, function, *args):
+        calls.append((function, args))
+        return original_run_in_executor(executor, function, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", tracking_run_in_executor)
 
     result = await api._fetch_power_status()
 
@@ -55,38 +58,52 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_concurrent_refreshes_do_not_run_ocr_in_parallel(monkeypatch):
-    started = asyncio.Event()
-    release = asyncio.Event()
+    started = threading.Event()
+    release = threading.Event()
     calls = 0
 
-    async def fake_to_thread(function, *args):
+    parsed = {
+        "type": "GROUP_SCHEDULE",
+        "date": "2099-01-01",
+        "groups": {
+            "1.1": {
+                "status": "OFF",
+                "outages": ["08:00-12:00"],
+            }
+        },
+        "intervals": [],
+        "message": "test",
+        "confidence": 1.0,
+    }
+
+    def fake_ocr(image_path):
         nonlocal calls
         calls += 1
         started.set()
-        try:
-            await release.wait()
-            return {
-                "type": "GROUP_SCHEDULE",
-                "date": "2099-01-01",
-                "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
-                "intervals": [],
-                "message": "test",
-                "confidence": 1.0,
-            }
-        finally:
-            api._ocr_gate.release()
+        if not release.wait(timeout=10):
+            raise TimeoutError("Test OCR worker was not released")
+        return parsed
 
-    monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(api, "extract_schedule_from_image", fake_ocr)
 
     first = asyncio.create_task(api.extract_schedule_with_gate("first.jpg"))
-    await started.wait()
-    second = await api.extract_schedule_with_gate("second.jpg")
-    release.set()
-    result = await first
 
-    assert result["type"] == "GROUP_SCHEDULE"
-    assert second is None
+    try:
+        assert await asyncio.to_thread(started.wait, 5), "First OCR worker did not start"
+
+        second = await api.extract_schedule_with_gate("second.jpg")
+
+        assert second is None
+        assert calls == 1
+    finally:
+        release.set()
+
+    result = await asyncio.wait_for(first, timeout=5)
+
+    assert result == parsed
     assert calls == 1
+    assert not api._ocr_gate.locked()
+
 
 @pytest.mark.asyncio
 async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_path):
@@ -271,3 +288,22 @@ def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_pa
 
     assert response.status_code == 200
     assert response.json()["message"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_ocr_executor_submission_failure_releases_gate(monkeypatch, tmp_path):
+    image_path = tmp_path / "executor-failure.jpg"
+    image_path.write_bytes(b"image")
+
+    loop = asyncio.get_running_loop()
+
+    def fail_submission(*args, **kwargs):
+        raise RuntimeError("executor submission failed")
+
+    monkeypatch.setattr(loop, "run_in_executor", fail_submission)
+
+    with pytest.raises(RuntimeError, match="executor submission failed"):
+        await api.extract_schedule_with_gate(str(image_path))
+
+    assert not api._ocr_gate.locked()
+    assert not image_path.exists()

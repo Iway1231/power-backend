@@ -157,19 +157,18 @@ def _consume_ocr_worker_result(worker: asyncio.Task) -> None:
 
 
 async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
-    """Run at most one OCR process while keeping cancellation safe.
-
-    The synchronous worker owns the lock and cleanup. If the awaiting
-    coroutine is cancelled, the worker still releases both resources only
-    after Tesseract and image processing have actually finished.
-    """
+    """Run at most one OCR process while keeping cancellation safe."""
     if not _ocr_gate.acquire(blocking=False):
         logger.warning("Skipping OCR while another OCR task is running")
         _remove_ocr_image(image_path)
         return None
 
     try:
-        worker = asyncio.create_task(asyncio.to_thread(_run_ocr_job, image_path))
+        worker = asyncio.get_running_loop().run_in_executor(
+            None,
+            _run_ocr_job,
+            image_path,
+        )
     except BaseException:
         _ocr_gate.release()
         _remove_ocr_image(image_path)
