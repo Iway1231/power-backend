@@ -24,6 +24,7 @@ from app.group_directory import (
     list_naftogaz_groups,
 )
 from app.image_loader import download_image
+from app.redis_store import stable_key
 from app.loe_api import (
     LOE_CACHE_TTL_SECONDS,
     available_buildings,
@@ -60,6 +61,7 @@ _status_cache_time: float = 0
 _status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _status_locks_guard = threading.Lock()
 _ocr_gate = threading.Lock()
+OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -83,21 +85,18 @@ def get_status_refresh_lock() -> asyncio.Lock:
 
 
 async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
-    """Run at most one OCR process per API process.
-
-    OCR is CPU-heavy and can run across event loops when the application is
-    exercised by multiple clients or test workers. A non-blocking thread lock
-    prevents a second Tesseract process from increasing CPU pressure; callers
-    already have the normal cached-status fallback when OCR is busy.
-    """
+    """Keep the OCR gate locked until the underlying worker finishes."""
     if not _ocr_gate.acquire(blocking=False):
         logger.warning("Skipping OCR while another OCR task is running")
         return None
 
-    try:
-        return await asyncio.to_thread(extract_schedule_from_image, image_path)
-    finally:
-        _ocr_gate.release()
+    def run_ocr_and_release():
+        try:
+            return extract_schedule_from_image(image_path)
+        finally:
+            _ocr_gate.release()
+
+    return await asyncio.to_thread(run_ocr_and_release)
 
 
 @router.get("/loe/cities", tags=["addresses"])
@@ -818,6 +817,30 @@ def load_fallback_status() -> Optional[PowerStatus]:
         return None
 
 
+def _is_cacheable_ocr_result(value):
+    if not isinstance(value, dict):
+        return False
+
+    if value.get("type") == "NO_OUTAGES":
+        return (
+            isinstance(value.get("groups"), dict)
+            and value["groups"] == {}
+            and value.get("date") is None
+            and isinstance(value.get("confidence"), dict)
+        )
+
+    date = value.get("date")
+    groups = value.get("groups")
+
+    if date is not None and not isinstance(date, str):
+        return False
+
+    if not isinstance(groups, dict):
+        return False
+
+    return bool(date) or bool(groups)
+
+
 async def _fetch_power_status():
     global _status_cache, _status_cache_time
 
@@ -841,28 +864,50 @@ async def _fetch_power_status():
             return save_status(parsed_text)
 
         try:
-            if not post.get("image"):
+            image_url = post.get("image")
+            if not image_url:
                 continue
 
-            image_path = await download_image(post["image"])
-            try:
-                ocr = await extract_schedule_with_gate(image_path)
-                if not ocr:
-                    continue
+            post_id = post.get("post_id")
+            cache_key = (
+                stable_key("ocr:v1", f"{post_id}\n{image_url}")
+                if isinstance(post_id, str) and post_id
+                else None
+            )
 
-                parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
-                if not parsed_image:
-                    continue
-                valid_result = True
-                if not is_group_schedule_active(parsed_image):
-                    continue
+            ocr = None
+            if cache_key:
+                cached_ocr = await _redis_store.get_json(cache_key)
+                if _is_cacheable_ocr_result(cached_ocr):
+                    ocr = cached_ocr
+                    logger.debug("Using cached OCR for Telegram post %s", post_id)
 
-                return save_status(parsed_image)
-            finally:
+            if ocr is None:
+                image_path = await download_image(image_url)
                 try:
-                    os.unlink(image_path)
-                except FileNotFoundError:
-                    pass
+                    ocr = await extract_schedule_with_gate(image_path)
+                finally:
+                    try:
+                        os.unlink(image_path)
+                    except FileNotFoundError:
+                        pass
+
+                if cache_key and _is_cacheable_ocr_result(ocr):
+                    await _redis_store.set_json(
+                        cache_key, ocr, OCR_CACHE_TTL_SECONDS
+                    )
+
+            if not ocr:
+                continue
+
+            parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
+            if not parsed_image:
+                continue
+            valid_result = True
+            if not is_group_schedule_active(parsed_image):
+                continue
+
+            return save_status(parsed_image)
 
         except Exception as e:
             logger.error("OCR error: %s", e, exc_info=True)

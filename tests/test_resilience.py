@@ -10,6 +10,11 @@ from app.main import app
 
 @pytest.mark.asyncio
 async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    worker_thread_ids = []
+
     monkeypatch.setattr(api, "_status_cache", None)
     monkeypatch.setattr(api, "_status_cache_time", 0)
     monkeypatch.setattr(
@@ -20,48 +25,14 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
             result=[{"text": "", "image": "https://example.test/image.jpg"}],
         ),
     )
-    monkeypatch.setattr(api, "download_image", lambda url: asyncio.sleep(0, result="image.jpg"))
-    monkeypatch.setattr(api, "parse_power_text", lambda text: None)
     monkeypatch.setattr(
-        api,
-        "extract_schedule_from_image",
-        lambda path: {
-            "type": "GROUP_SCHEDULE",
-            "date": "2099-01-01",
-            "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
-            "intervals": [],
-            "message": "test",
-            "confidence": 1.0,
-        },
+        api, "download_image",
+        lambda url: asyncio.sleep(0, result="image.jpg"),
     )
-    monkeypatch.setattr(api, "is_group_schedule_active", lambda parsed: True)
-    monkeypatch.setattr(api, "save_status", lambda parsed: parsed)
+    monkeypatch.setattr(api, "parse_power_text", lambda text: None)
 
-    calls = []
-
-    async def fake_to_thread(function, *args):
-        calls.append((function, args))
-        return function(*args)
-
-    monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
-
-    result = await api._fetch_power_status()
-
-    assert result["type"] == "GROUP_SCHEDULE"
-    assert calls == [(api.extract_schedule_from_image, ("image.jpg",))]
-
-
-@pytest.mark.asyncio
-async def test_concurrent_refreshes_do_not_run_ocr_in_parallel(monkeypatch):
-    started = asyncio.Event()
-    release = asyncio.Event()
-    calls = 0
-
-    async def fake_to_thread(function, *args):
-        nonlocal calls
-        calls += 1
-        started.set()
-        await release.wait()
+    def fake_ocr(path):
+        worker_thread_ids.append(threading.get_ident())
         return {
             "type": "GROUP_SCHEDULE",
             "date": "2099-01-01",
@@ -71,17 +42,69 @@ async def test_concurrent_refreshes_do_not_run_ocr_in_parallel(monkeypatch):
             "confidence": 1.0,
         }
 
-    monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(api, "extract_schedule_from_image", fake_ocr)
+    monkeypatch.setattr(api, "is_group_schedule_active", lambda parsed: True)
+    monkeypatch.setattr(api, "save_status", lambda parsed: parsed)
 
-    first = asyncio.create_task(api.extract_schedule_with_gate("first.jpg"))
-    await started.wait()
-    second = await api.extract_schedule_with_gate("second.jpg")
-    release.set()
+    result = await api._fetch_power_status()
+
+    assert result["type"] == "GROUP_SCHEDULE"
+    assert len(worker_thread_ids) == 1
+    assert worker_thread_ids[0] != loop_thread_id
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refreshes_do_not_run_ocr_in_parallel(monkeypatch):
+    import threading
+
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_finished = threading.Event()
+    calls = []
+
+    def blocking_ocr(path):
+        calls.append(path)
+        worker_started.set()
+        try:
+            if not worker_release.wait(timeout=5):
+                raise TimeoutError("Test OCR worker was not released")
+            return {
+                "type": "GROUP_SCHEDULE",
+                "date": "2099-01-01",
+                "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
+                "intervals": [],
+                "message": "test",
+                "confidence": 1.0,
+            }
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(api, "extract_schedule_from_image", blocking_ocr)
+
+    assert api._ocr_gate.acquire(blocking=False)
+    api._ocr_gate.release()
+
+    try:
+        first = asyncio.create_task(
+            api.extract_schedule_with_gate("first.jpg")
+        )
+
+        assert await asyncio.to_thread(worker_started.wait, 3), (
+            "OCR worker did not start"
+        )
+
+        second = await api.extract_schedule_with_gate("second.jpg")
+
+        assert second is None
+        assert calls == ["first.jpg"]
+    finally:
+        worker_release.set()
+
     result = await first
 
     assert result["type"] == "GROUP_SCHEDULE"
-    assert second is None
-    assert calls == 1
+    assert await asyncio.to_thread(worker_finished.wait, 3)
+    assert calls == ["first.jpg"]
 
 
 @pytest.mark.asyncio
@@ -205,3 +228,74 @@ def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_pa
 
     assert response.status_code == 200
     assert response.json()["message"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_ocr_keeps_gate_locked_until_worker_finishes(monkeypatch):
+    import threading
+
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_finished = threading.Event()
+
+    def blocking_ocr(path):
+        worker_started.set()
+        try:
+            if not worker_release.wait(timeout=10):
+                raise TimeoutError("Test OCR worker was not released")
+            return {
+                "type": "GROUP_SCHEDULE",
+                "date": "2099-01-01",
+                "groups": {"1.1": {"status": "OFF"}},
+                "confidence": 1.0,
+            }
+        finally:
+            worker_finished.set()
+
+    monkeypatch.setattr(api, "extract_schedule_from_image", blocking_ocr)
+
+    # Переконуємося, що тест починається з вільним OCR gate.
+    assert api._ocr_gate.acquire(blocking=False)
+    api._ocr_gate.release()
+
+    try:
+        first_task = asyncio.create_task(
+            api.extract_schedule_with_gate("first.jpg")
+        )
+
+        assert await asyncio.to_thread(worker_started.wait, 3), (
+            "OCR worker did not start"
+        )
+
+        first_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_task
+
+        # Скасування корутини не повинно звільнити gate,
+        # поки фоновий потік OCR ще працює.
+        second_result = await api.extract_schedule_with_gate("second.jpg")
+        assert second_result is None
+        assert not worker_finished.is_set()
+
+    finally:
+        worker_release.set()
+
+    assert await asyncio.to_thread(worker_finished.wait, 3), (
+        "OCR worker did not finish"
+    )
+
+    # Чекаємо, поки wrapper завершить роботу і звільнить gate.
+    gate_released = False
+    for _ in range(100):
+        if api._ocr_gate.acquire(blocking=False):
+            api._ocr_gate.release()
+            gate_released = True
+            break
+        await asyncio.sleep(0.01)
+
+    assert gate_released, "OCR gate was not released after worker completion"
+
+    # Після завершення попереднього потоку новий OCR має працювати.
+    result = await api.extract_schedule_with_gate("third.jpg")
+    assert result is not None
+    assert result["type"] == "GROUP_SCHEDULE"
