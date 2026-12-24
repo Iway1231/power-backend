@@ -1,0 +1,60 @@
+services:
+  redis-it:
+    image: redis:7-alpine
+    container_name: power-backend-ocr-it-redis-20261025
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - power-backend-ocr-it-redis-20261025:/data
+    networks:
+      - power-backend-ocr-it-20261025
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api-it:
+    build:
+      context: .
+      target: runtime
+    image: power-backend:ocr-it-20261025
+    container_name: power-backend-ocr-it-api-20261025
+    restart: "no"
+    environment:
+      ENVIRONMENT: test
+      APP_VERSION: ocr-integration-20261025
+      HOST: 0.0.0.0
+      PORT: "18080"
+      LOG_FORMAT: console
+      STATUS_REFRESH_TIMEOUT_SECONDS: "90"
+      REDIS_URL: redis://redis-it:6379/0
+      REDIS_KEY_PREFIX: power-backend-it-20261025
+      DATA_DIR: /app/data
+      TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
+    depends_on:
+      redis-it:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - power-backend-ocr-it-data-20261025:/app/data
+    networks:
+      - power-backend-ocr-it-20261025
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "18080", "--proxy-headers", "--forwarded-allow-ips=*"]
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18080/api/v1/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  power-backend-ocr-it-20261025:
+    name: power-backend-ocr-it-20261025
+
+volumes:
+  power-backend-ocr-it-redis-20261025:
+    name: power-backend-ocr-it-redis-20261025
+  power-backend-ocr-it-data-20261025:
+    name: power-backend-ocr-it-data-20261025

@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -20,6 +21,32 @@ _LOCAL_TESSERACT = Path(__file__).resolve().parent.parent / "tesseract.exe"
 if _LOCAL_TESSERACT.exists():
     pytesseract.pytesseract.tesseract_cmd = str(_LOCAL_TESSERACT)
     os.environ.setdefault("TESSDATA_PREFIX", str(_LOCAL_TESSERACT.parent / "tessdata"))
+
+
+def _terminate_tesseract_process(process, code: int) -> None:
+    """Terminate, reap, and only then force-kill a timed-out Tesseract."""
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        process.returncode = code
+        return
+
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        process.wait()
+    finally:
+        process.returncode = code
+
+
+# pytesseract delegates timeout cleanup to this hook. Its default helper
+# kills a still-running process without a final wait, which can leave a child
+# unreaped on some platforms.
+pytesseract.pytesseract.kill = _terminate_tesseract_process
 
 DEBUG_DIR = "debug"
 os.makedirs(DEBUG_DIR, exist_ok=True)
@@ -132,16 +159,16 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
             gray_crop = cv2.resize(gray_crop, None, fx=6, fy=6, interpolation=cv2.INTER_CUBIC)
             candidates.append((gray_crop, "--psm 7 -c tessedit_char_whitelist=0123456789."))
 
+    wide_roi = img[int(h * 0.04) : int(h * 0.14), int(w * 0.20) : int(w * 0.75)]
+    wide_gray = cv2.cvtColor(wide_roi, cv2.COLOR_BGR2GRAY)
+    wide_gray = cv2.resize(wide_gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+    candidates.append((wide_gray, "--psm 6"))
+
     roi = img[int(h * 0.05) : int(h * 0.17), int(w * 0.35) : int(w * 0.65)]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
     _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     candidates.append((thresh, "--psm 7 -c tessedit_char_whitelist=0123456789."))
-
-    wide_roi = img[int(h * 0.04) : int(h * 0.14), int(w * 0.20) : int(w * 0.75)]
-    wide_gray = cv2.cvtColor(wide_roi, cv2.COLOR_BGR2GRAY)
-    wide_gray = cv2.resize(wide_gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-    candidates.append((wide_gray, "--psm 6"))
 
     for candidate, config in candidates:
         raw = pytesseract.image_to_string(

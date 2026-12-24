@@ -73,18 +73,15 @@ async def test_concurrent_refreshes_do_not_run_ocr_in_parallel(monkeypatch):
         nonlocal calls
         calls += 1
         started.set()
-        try:
-            await release.wait()
-            return {
-                "type": "GROUP_SCHEDULE",
-                "date": "2099-01-01",
-                "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
-                "intervals": [],
-                "message": "test",
-                "confidence": 1.0,
-            }
-        finally:
-            api._ocr_gate.release()
+        await release.wait()
+        return {
+            "type": "GROUP_SCHEDULE",
+            "date": "2099-01-01",
+            "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
+            "intervals": [],
+            "message": "test",
+            "confidence": 1.0,
+        }
 
     monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
 
@@ -118,8 +115,7 @@ async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_p
     task = asyncio.create_task(api.extract_schedule_with_gate(str(image_path)))
     await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    assert not task.done()
 
     second_path = tmp_path / "second.jpg"
     second_path.write_bytes(b"image")
@@ -129,6 +125,8 @@ async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_p
 
     release.set()
     await asyncio.wait_for(asyncio.to_thread(finished.wait), timeout=1)
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert not image_path.exists()
 
     third_path = tmp_path / "third.jpg"

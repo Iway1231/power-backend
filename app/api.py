@@ -8,8 +8,11 @@ import os
 import tempfile
 import threading
 import time
+import uuid
 import weakref
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Dict, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -62,12 +65,68 @@ _status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _status_locks_guard = threading.Lock()
 _ocr_gate = threading.Lock()
 _ocr_memory_cache: dict[str, dict] = {}
+_pending_ocr_tasks: set[asyncio.Task] = set()
+_active_refresh_token: ContextVar[object | None] = ContextVar(
+    "active_refresh_token",
+    default=None,
+)
 STATUS_REFRESH_INTERVAL_SECONDS = 300
 STATUS_MAX_AGE_SECONDS = (
     STATUS_REFRESH_INTERVAL_SECONDS + config.SETTINGS.status_refresh_timeout_seconds
 )
 POWER_SCHEDULE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+OCR_LOCK_KEY = "ocr:global"
+OCR_LOCK_LEASE_SECONDS = 300
+OCR_LOCK_RENEW_INTERVAL_SECONDS = 30
+OCR_DRAIN_TIMEOUT_SECONDS = 30
+REFRESH_LOCK_KEY = "status:refresh"
+REFRESH_LOCK_LEASE_SECONDS = 300
+
+
+def _try_acquire_file_lock(key: str):
+    """Fallback process lock for local deployments without configured Redis."""
+    lock_path = Path(tempfile.gettempdir()) / f"{stable_key('power-lock', key)}.lock"
+    handle = None
+    try:
+        lock_path.touch(exist_ok=True)
+        handle = lock_path.open("r+b")
+        handle.seek(0)
+        if handle.read(1) == b"":
+            handle.seek(0)
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        if handle is not None:
+            handle.close()
+        return None
+    return handle
+
+
+def _release_file_lock(handle) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        logger.warning("Local OCR lock release failed", exc_info=True)
+    finally:
+        handle.close()
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -169,14 +228,200 @@ def _remove_ocr_image(image_path: str) -> None:
 
 
 def _run_ocr_job(image_path: str) -> Optional[dict]:
-    """Run one already-admitted OCR job and own its resource lifecycle."""
+    """Run OCR in a worker thread; the async wrapper owns cleanup."""
     started = time.perf_counter()
     try:
         return extract_schedule_from_image(image_path)
     finally:
-        _ocr_gate.release()
-        _remove_ocr_image(image_path)
         logger.info("OCR finished in %.3fs", time.perf_counter() - started)
+
+
+def _track_ocr_task(task: asyncio.Task) -> None:
+    _pending_ocr_tasks.add(task)
+
+    def finished(completed: asyncio.Task) -> None:
+        _pending_ocr_tasks.discard(completed)
+        if not completed.cancelled():
+            error = completed.exception()
+            if error is not None:
+                logger.warning(
+                    "OCR worker failed",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+    task.add_done_callback(finished)
+
+
+async def _run_ocr_job_with_lock(
+    image_path: str,
+    lock_token: object | None,
+) -> Optional[dict]:
+    stop_heartbeat = asyncio.Event()
+    lease_lost = asyncio.Event()
+    heartbeat = None
+
+    redis_token = lock_token[0] if isinstance(lock_token, tuple) else lock_token
+
+    worker: Optional[asyncio.Task] = None
+    cleanup_cancelled = False
+    try:
+        if isinstance(redis_token, str):
+            heartbeat_coro = _renew_redis_lock_until(
+                stop_heartbeat,
+                lease_lost,
+                OCR_LOCK_KEY,
+                redis_token,
+                OCR_LOCK_LEASE_SECONDS,
+                "OCR",
+            )
+            try:
+                heartbeat = asyncio.create_task(heartbeat_coro)
+            except BaseException:
+                heartbeat_coro.close()
+                raise
+
+        worker_coro = asyncio.to_thread(_run_ocr_job, image_path)
+        try:
+            worker = asyncio.create_task(worker_coro)
+        except BaseException:
+            worker_coro.close()
+            raise
+        result = await asyncio.shield(worker)
+        if lease_lost.is_set():
+            logger.error("Discarding OCR result after distributed lease loss")
+            return None
+        return result
+    except asyncio.CancelledError:
+        # The caller may be an HTTP request; keep ownership until the real
+        # worker, and therefore Tesseract, has actually finished.
+        while worker is not None and not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        if worker is not None:
+            try:
+                worker.result()
+            except Exception:
+                logger.warning("OCR worker failed after cancellation", exc_info=True)
+        raise
+    finally:
+        stop_heartbeat.set()
+        if heartbeat is not None and not heartbeat.done():
+            heartbeat.cancel()
+        if heartbeat is not None:
+            await asyncio.gather(heartbeat, return_exceptions=True)
+        try:
+            await _release_coordination_lock(OCR_LOCK_KEY, lock_token)
+        except asyncio.CancelledError:
+            # Complete local cleanup before preserving cancellation.
+            cleanup_cancelled = True
+        except Exception:
+            logger.warning("OCR coordination cleanup failed", exc_info=True)
+        finally:
+            _remove_ocr_image(image_path)
+            try:
+                _ocr_gate.release()
+            except RuntimeError:
+                logger.error("OCR gate was already released")
+        if cleanup_cancelled:
+            raise asyncio.CancelledError
+
+
+async def _acquire_distributed_lock(
+    key: str,
+    lease_seconds: int,
+) -> tuple[bool, object | None]:
+    """Return (allowed, token); refuse work if configured Redis is unavailable."""
+    local_lock = _try_acquire_file_lock(key)
+    if local_lock is None:
+        return False, None
+    if not _redis_store.enabled:
+        return True, local_lock
+    token = uuid.uuid4().hex
+    try:
+        acquired = await _redis_store.acquire_lock(key, token, lease_seconds)
+    except BaseException:
+        _release_file_lock(local_lock)
+        raise
+    if acquired is not True:
+        _release_file_lock(local_lock)
+        logger.warning("Skipping work because distributed lock %s is unavailable", key)
+        return False, None
+    return True, (token, local_lock)
+
+
+async def _release_coordination_lock(key: str, token: object | None) -> None:
+    if token is None:
+        return
+    redis_token = token[0] if isinstance(token, tuple) else token
+    file_lock = token[1] if isinstance(token, tuple) else token
+    cancelled = False
+    try:
+        if isinstance(redis_token, str):
+            try:
+                await _redis_store.release_lock(key, redis_token)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                logger.warning("Coordination lock release failed for %s", key, exc_info=True)
+    finally:
+        if file_lock is not None and not isinstance(file_lock, str):
+            try:
+                _release_file_lock(file_lock)
+            except Exception:
+                logger.warning("File coordination lock release failed for %s", key, exc_info=True)
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _renew_redis_lock_until(
+    stop_event: asyncio.Event,
+    lost_event: asyncio.Event,
+    key: str,
+    token: str,
+    lease_seconds: int,
+    label: str,
+) -> None:
+    interval = max(0.01, min(OCR_LOCK_RENEW_INTERVAL_SECONDS, lease_seconds / 3))
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            return
+        except asyncio.TimeoutError:
+            try:
+                renewed = await _redis_store.renew_lock(key, token, lease_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                lost_event.set()
+                logger.exception("%s distributed lease heartbeat failed", label)
+                return
+            if renewed is not True:
+                lost_event.set()
+                logger.error("%s distributed lease renewal was not confirmed", label)
+                return
+
+
+async def _coordination_lock_owned(key: str, token: object | None) -> bool:
+    if token is None:
+        return True
+    redis_token = token[0] if isinstance(token, tuple) else token
+    if not isinstance(redis_token, str):
+        return True
+    return await _redis_store.is_lock_owner(key, redis_token) is True
+
+
+async def drain_pending_ocr_tasks() -> None:
+    if not _pending_ocr_tasks:
+        return
+    tasks = tuple(_pending_ocr_tasks)
+    _done, pending = await asyncio.wait(tasks, timeout=OCR_DRAIN_TIMEOUT_SECONDS)
+    if pending:
+        logger.error(
+            "Timed out waiting for %d OCR worker(s) during shutdown",
+            len(pending),
+        )
 
 
 def _consume_ocr_worker_result(worker: asyncio.Task) -> None:
@@ -188,9 +433,8 @@ def _consume_ocr_worker_result(worker: asyncio.Task) -> None:
 async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
     """Run at most one OCR process while keeping cancellation safe.
 
-    The synchronous worker owns the lock and cleanup. If the awaiting
-    coroutine is cancelled, the worker still releases both resources only
-    after Tesseract and image processing have actually finished.
+    The wrapper owns the gate and coordination locks after task creation.
+    Cancellation waits for the worker before cleanup releases ownership.
     """
     if not _ocr_gate.acquire(blocking=False):
         logger.warning("Skipping OCR while another OCR task is running")
@@ -198,14 +442,109 @@ async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
         return None
 
     try:
-        worker = asyncio.create_task(asyncio.to_thread(_run_ocr_job, image_path))
+        allowed, lock_token = await _acquire_distributed_lock(
+            OCR_LOCK_KEY,
+            OCR_LOCK_LEASE_SECONDS,
+        )
     except BaseException:
         _ocr_gate.release()
         _remove_ocr_image(image_path)
         raise
+    if not allowed:
+        _ocr_gate.release()
+        _remove_ocr_image(image_path)
+        return None
+
+    wrapper_coro = _run_ocr_job_with_lock(image_path, lock_token)
+    try:
+        worker = asyncio.create_task(wrapper_coro)
+        _track_ocr_task(worker)
+    except BaseException:
+        # A successfully created wrapper owns cleanup even if tracking fails.
+        wrapper_created = "worker" in locals()
+        if not wrapper_created:
+            if not wrapper_coro.cr_running and not wrapper_coro.cr_await:
+                wrapper_coro.close()
+            caller_cancelled = False
+            try:
+                cleanup_coro = _release_coordination_lock(OCR_LOCK_KEY, lock_token)
+                cleanup_task = None
+                try:
+                    cleanup_task = asyncio.create_task(cleanup_coro)
+                except Exception:
+                    try:
+                        cleanup_task = asyncio.get_running_loop().create_task(cleanup_coro)
+                    except Exception:
+                        logger.warning(
+                            "Could not schedule OCR coordination cleanup task; awaiting the same cleanup coroutine inline",
+                            exc_info=True,
+                        )
+                        try:
+                            await cleanup_coro
+                        except asyncio.CancelledError:
+                            logger.warning(
+                                "OCR coordination cleanup was interrupted during inline fallback; "
+                                "coordination lock may remain held",
+                                exc_info=True,
+                            )
+                            current_task = asyncio.current_task()
+                            caller_cancelled = bool(
+                                current_task is not None and current_task.cancelling()
+                            )
+                        except Exception:
+                            logger.warning(
+                                "OCR coordination cleanup failed after wrapper task creation error",
+                                exc_info=True,
+                            )
+                if cleanup_task is not None:
+                    while True:
+                        try:
+                            await asyncio.shield(cleanup_task)
+                        except asyncio.CancelledError:
+                            current_task = asyncio.current_task()
+                            caller_cancelled = caller_cancelled or bool(
+                                current_task is not None and current_task.cancelling()
+                            )
+                            if cleanup_task.done():
+                                break
+                        except Exception:
+                            logger.warning(
+                                "OCR coordination cleanup failed after wrapper task creation error",
+                                exc_info=True,
+                            )
+                            break
+                        else:
+                            break
+                    if cleanup_task.cancelled():
+                        logger.warning("OCR coordination cleanup task was cancelled independently")
+                current_task = asyncio.current_task()
+                caller_cancelled = caller_cancelled or bool(
+                    current_task is not None and current_task.cancelling()
+                )
+            finally:
+                try:
+                    _ocr_gate.release()
+                except RuntimeError:
+                    logger.error("OCR gate was already released")
+                finally:
+                    _remove_ocr_image(image_path)
+            if caller_cancelled:
+                raise asyncio.CancelledError
+        raise
 
     worker.add_done_callback(_consume_ocr_worker_result)
-    return await asyncio.shield(worker)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Do not propagate request cancellation until the worker has released
+        # both the local gate and the distributed lease.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        worker.result()
+        raise
 
 
 @router.get("/loe/cities", tags=["addresses"])
@@ -937,14 +1276,45 @@ async def refresh_power_status_once() -> bool:
         return False
 
     await lock.acquire()
-    started = time.perf_counter()
+    refresh_token = None
+    stop_heartbeat = asyncio.Event()
+    lease_lost = asyncio.Event()
+    heartbeat = None
+    token_context = None
     try:
+        allowed, refresh_token = await _acquire_distributed_lock(
+            REFRESH_LOCK_KEY,
+            REFRESH_LOCK_LEASE_SECONDS,
+        )
+        if not allowed:
+            return False
+        token_context = _active_refresh_token.set(refresh_token)
+        redis_token = refresh_token[0] if isinstance(refresh_token, tuple) else refresh_token
+        if isinstance(redis_token, str):
+            heartbeat = asyncio.create_task(
+                _renew_redis_lock_until(
+                    stop_heartbeat,
+                    lease_lost,
+                    REFRESH_LOCK_KEY,
+                    redis_token,
+                    REFRESH_LOCK_LEASE_SECONDS,
+                    "Refresh",
+                )
+            )
+        started = time.perf_counter()
         result = await asyncio.wait_for(
             _fetch_power_status(),
             timeout=config.SETTINGS.status_refresh_timeout_seconds,
         )
+        if lease_lost.is_set():
+            logger.error("Discarding refresh result after distributed lease loss")
+            return False
         result_payload = result.model_dump() if isinstance(result, PowerStatus) else result
-        if isinstance(result_payload, dict) and result_payload.get("date") == current_status_date():
+        if (
+            isinstance(result_payload, dict)
+            and result_payload.get("date") == current_status_date()
+            and await _coordination_lock_owned(REFRESH_LOCK_KEY, refresh_token)
+        ):
             _save_legacy_status(result_payload)
             try:
                 await _redis_store.set_json(
@@ -965,7 +1335,17 @@ async def refresh_power_status_once() -> bool:
         )
         return False
     finally:
-        lock.release()
+        stop_heartbeat.set()
+        if heartbeat is not None and not heartbeat.done():
+            heartbeat.cancel()
+        if heartbeat is not None:
+            await asyncio.gather(heartbeat, return_exceptions=True)
+        try:
+            await _release_coordination_lock(REFRESH_LOCK_KEY, refresh_token)
+        finally:
+            if token_context is not None:
+                _active_refresh_token.reset(token_context)
+            lock.release()
 
 
 async def run_background_refresh_loop(
@@ -1188,6 +1568,9 @@ async def _fetch_power_status():
         candidates[status_date] = (parsed, published_at)
         # Persist validated dates immediately so a later OCR timeout cannot
         # discard a status already found in this refresh.
+        refresh_token = _active_refresh_token.get()
+        if not await _coordination_lock_owned(REFRESH_LOCK_KEY, refresh_token):
+            raise StatusRefreshUnavailable("Refresh ownership was lost before persistence")
         try:
             await save_dated_status(parsed, published_at)
         except Exception:

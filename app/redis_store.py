@@ -78,6 +78,110 @@ class RedisStore:
         )
         return bool(result)
 
+    async def acquire_lock(self, key: str, token: str, lease_seconds: int) -> Optional[bool]:
+        """Acquire a lease lock, returning None when Redis is unavailable."""
+        client = await self._client_or_none()
+        if client is None:
+            return None
+        try:
+            return bool(
+                await client.set(
+                    self.key(key),
+                    token,
+                    nx=True,
+                    ex=max(1, int(lease_seconds)),
+                )
+            )
+        except Exception as exc:
+            logger.warning("Redis lock acquisition unavailable: %s", exc)
+            self._retry_after = time.monotonic() + 30
+            if self._client is not None:
+                try:
+                    await self._client.aclose()
+                except Exception:
+                    pass
+            self._client = None
+            return None
+
+    async def release_lock(self, key: str, token: str) -> Optional[bool]:
+        """Release a lock only when its value still belongs to this owner."""
+        client = await self._client_or_none()
+        if client is None:
+            return None
+
+        script = (
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('del', KEYS[1]) else return 0 end"
+        )
+        try:
+            return bool(await client.eval(script, 1, self.key(key), token))
+        except Exception as exc:
+            logger.warning("Redis lock release unavailable: %s", exc)
+            self._retry_after = time.monotonic() + 30
+            if self._client is not None:
+                try:
+                    await self._client.aclose()
+                except Exception:
+                    pass
+            self._client = None
+            return None
+
+    async def renew_lock(self, key: str, token: str, lease_seconds: int) -> Optional[bool]:
+        """Extend a lease only when its value still belongs to this owner."""
+        client = await self._client_or_none()
+        if client is None:
+            return None
+
+        script = (
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+            "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+        )
+        try:
+            return bool(
+                await client.eval(
+                    script,
+                    1,
+                    self.key(key),
+                    token,
+                    str(max(1, int(lease_seconds))),
+                )
+            )
+        except Exception as exc:
+            logger.warning("Redis lock renewal unavailable: %s", exc)
+            self._retry_after = time.monotonic() + 30
+            if self._client is not None:
+                try:
+                    await self._client.aclose()
+                except Exception:
+                    pass
+            self._client = None
+            return None
+
+    async def is_lock_owner(self, key: str, token: str) -> Optional[bool]:
+        """Confirm ownership without extending the lease."""
+        client = await self._client_or_none()
+        if client is None:
+            return None
+        try:
+            return bool(
+                await client.eval(
+                    "return redis.call('get', KEYS[1]) == ARGV[1] and 1 or 0",
+                    1,
+                    self.key(key),
+                    token,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Redis lock ownership check unavailable: %s", exc)
+            self._retry_after = time.monotonic() + 30
+            if self._client is not None:
+                try:
+                    await self._client.aclose()
+                except Exception:
+                    pass
+            self._client = None
+            return None
+
     async def increment_with_window(
         self,
         key: str,
