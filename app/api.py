@@ -382,9 +382,13 @@ def get_app_bootstrap():
 
 
 def build_group_state(groups: Dict[str, List[str]]) -> Dict[str, dict]:
+    """Describe every group. An empty list means no outages; a missing group is unknown."""
     result = {}
     for g in GROUP_ORDER:
-        outages = sorted(set(groups.get(g, [])))
+        if g not in groups:
+            result[g] = {"status": "UNKNOWN", "outages": []}
+            continue
+        outages = sorted(set(groups[g]))
         result[g] = {
             "status": "OFF" if outages else "ON",
             "outages": outages,
@@ -479,7 +483,7 @@ def _overall_confidence(conf) -> float:
 def _ocr_cache_key(image_digest: str) -> str:
     # The result depends only on the image bytes. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v4:{image_digest}"
+    return f"ocr:v5:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -789,6 +793,20 @@ def build_my_naftogaz_status(
         outages = sorted(
             {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
         )
+        if not outages and group_status.get("status", "UNKNOWN") == "UNKNOWN":
+            return {
+                **build_personal_status_error(
+                    "naftogaz",
+                    f"Стан групи {group} невідомий",
+                    "Стан світла невідомий",
+                    f"Не вдалося прочитати групу {group} на графіку",
+                    [build_detail("Група", group), build_detail("Дата", status.get("date"))],
+                ),
+                "group": group,
+                "outages": [],
+                "date": status.get("date"),
+                "source_type": status.get("type"),
+            }
         has_outage = bool(outages)
         return {
             "operator": "naftogaz",
@@ -1354,13 +1372,20 @@ def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optiona
     if not updates or status.get("type") not in ("GROUP_SCHEDULE", "DAILY_STATUS"):
         return status
 
-    outages = {
-        group: value.get("outages") or [] for group, value in (status.get("groups") or {}).items()
-    }
+    if status["type"] == "DAILY_STATUS":
+        outages = {group: [] for group in GROUP_ORDER}
+    else:
+        outages = {
+            group: value.get("outages") or []
+            for group, value in (status.get("groups") or {}).items()
+            if value.get("status") != "UNKNOWN"
+        }
+    now = _current_local_datetime()
+    minutes = now.hour * 60 + now.minute if status.get("date") == now.date().isoformat() else 0
     changed_at = _published_local_datetime(updates[-1]["published_at"])
     status.update(
         type="GROUP_SCHEDULE",
-        groups=build_group_state(apply_schedule_updates(outages, updates)),
+        groups=build_group_state(apply_schedule_updates(outages, updates, minutes)),
         message=f"Графік змінено за повідомленням від {changed_at:%H:%M}",
     )
     return status

@@ -48,6 +48,8 @@ GET /api/v1/mobile/home?operator=loe&city=Шкло&street=1-го%20Травня&
 
 When the electricity source has no data, `/mobile/home` still returns `200` with the other sections: the electricity section has `status` `UNKNOWN`, `has_outage` `null`, and `source_available` `false`. `/status` and `/my-status` return `503` in that case.
 
+In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed), `ON` (the schedule shows no outages), or `UNKNOWN` (the group could not be read from the schedule image, so its `outages` are empty). `/my-status` returns `has_outage` `null` for an `UNKNOWN` group.
+
 ## Error Contract
 
 All errors use this shape:
