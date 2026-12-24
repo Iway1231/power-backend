@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -14,7 +15,7 @@ from app.config import GROUP_ORDER
 
 logger = logging.getLogger(__name__)
 
-TESSERACT_TIMEOUT_SECONDS = 20
+TESSERACT_TIMEOUT_SECONDS = 45
 
 _LOCAL_TESSERACT = Path(__file__).resolve().parent.parent / "tesseract.exe"
 if _LOCAL_TESSERACT.exists():
@@ -38,8 +39,11 @@ VALID_INTERVALS = {
     "04:00-08:00",
     "06:00-08:00",
     "08:00-12:00",
+    "10:00-14:00",
     "12:00-16:00",
+    "14:00-18:00",
     "16:00-20:00",
+    "18:00-22:00",
     "20:00-22:00",
     "20:00-23:59",
 }
@@ -70,11 +74,25 @@ TIME_RE = re.compile(
 
 
 def extract_schedule_from_image(image_path: str) -> Optional[dict]:
+    started = time.monotonic()
     img = cv2.imread(image_path)
+    logger.info("[OCR-TIMING] image_loaded=%s", img is not None)
     if img is None:
         return None
 
-    if detect_no_outages(img):
+    # Спочатку шукаємо дату: повноекранний OCR для звичайного
+    # графіка може витрачати майже весь тайм-аут.
+    stage_started = time.monotonic()
+    date = extract_date_strict(img)
+    logger.info(
+        "[OCR-TIMING] stage=date duration_seconds=%.2f found=%s",
+        time.monotonic() - stage_started,
+        date is not None,
+    )
+
+    # Перевіряємо повідомлення про відсутність відключень
+    # лише тоді, коли дату не вдалося розпізнати.
+    if date is None and detect_no_outages(img):
         return {
             "groups": {},
             "date": None,
@@ -82,14 +100,18 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
             "type": "NO_OUTAGES",
         }
 
-    date = extract_date_strict(img)
-
     tiles = split_tiles(img)
     groups: Dict[str, List[str]] = {}
 
     for idx, tile in enumerate(tiles):
         group = GROUP_ORDER[idx]
+        stage_started = time.monotonic()
         text = ocr_tile(tile)
+        logger.info(
+            "[OCR-TIMING] stage=tile group=%s duration_seconds=%.2f",
+            group,
+            time.monotonic() - stage_started,
+        )
         intervals = extract_intervals(text)
 
         if intervals:

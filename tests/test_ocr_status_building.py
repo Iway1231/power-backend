@@ -14,7 +14,7 @@ def test_empty_non_schedule_image_is_skipped():
     assert result is None
 
 
-def test_empty_dated_schedule_becomes_daily_status():
+def test_empty_dated_schedule_is_not_treated_as_no_outages():
     result = build_status_from_ocr(
         {
             "groups": {},
@@ -24,9 +24,4 @@ def test_empty_dated_schedule_becomes_daily_status():
         None,
     )
 
-    assert result == {
-        "type": "DAILY_STATUS",
-        "message": "Відключень не заплановано",
-        "date": "2026-06-06",
-        "confidence": 0.6,
-    }
+    assert result is None

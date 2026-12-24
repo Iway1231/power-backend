@@ -1,6 +1,7 @@
 # app/api.py
 
 import asyncio
+from asyncio import to_thread
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ from app.loe_api import (
 from app.models import PowerStatus
 from app.ocr import extract_schedule_from_image
 from app.parser import parse_power_text
-from app.redis_store import RedisStore
+from app.redis_store import RedisStore, stable_key
 from app.telegram_html import fetch_latest_posts
 from app.water import get_water_status
 
@@ -57,6 +58,179 @@ _status_cache: Optional[dict] = None
 _status_cache_time: float = 0
 _status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _status_locks_guard = threading.Lock()
+_ocr_gate = threading.Lock()
+OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+
+_ocr_pending_images: set[str] = set()
+_ocr_pending_images_guard = threading.Lock()
+_ocr_cleanup_retry_delays = (0.05, 0.2, 0.5)
+_ocr_cleanup_task: Optional[asyncio.Task[None]] = None
+
+def _remove_ocr_image(image_path: str) -> None:
+    try:
+        os.unlink(image_path)
+    except FileNotFoundError:
+        with _ocr_pending_images_guard:
+            _ocr_pending_images.discard(image_path)
+    except OSError:
+        with _ocr_pending_images_guard:
+            _ocr_pending_images.add(image_path)
+        logger.warning(
+            "Could not remove temporary image %s; keeping it tracked for retry",
+            image_path,
+            exc_info=True,
+        )
+        _schedule_pending_ocr_cleanup()
+    else:
+        with _ocr_pending_images_guard:
+            _ocr_pending_images.discard(image_path)
+
+
+def _retry_pending_ocr_image_cleanup() -> None:
+    with _ocr_pending_images_guard:
+        pending_images = tuple(_ocr_pending_images)
+    for image_path in pending_images:
+        _remove_ocr_image(image_path)
+
+
+async def _retry_pending_ocr_image_cleanup_bounded() -> None:
+    for delay in _ocr_cleanup_retry_delays:
+        await asyncio.sleep(delay)
+        _retry_pending_ocr_image_cleanup()
+        with _ocr_pending_images_guard:
+            if not _ocr_pending_images:
+                return
+
+
+def _finish_pending_ocr_cleanup(task: asyncio.Task[None]) -> None:
+    global _ocr_cleanup_task
+    if _ocr_cleanup_task is task:
+        _ocr_cleanup_task = None
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.error("Pending OCR image cleanup task failed", exc_info=True)
+
+
+def _schedule_pending_ocr_cleanup() -> None:
+    global _ocr_cleanup_task
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if _ocr_cleanup_task is not None and not _ocr_cleanup_task.done():
+        return
+
+    cleanup_coro = _retry_pending_ocr_image_cleanup_bounded()
+    try:
+        _ocr_cleanup_task = loop.create_task(
+            cleanup_coro,
+            name="ocr-image-cleanup",
+        )
+    except RuntimeError:
+        cleanup_coro.close()
+        logger.warning("Could not schedule pending OCR image cleanup", exc_info=True)
+        return
+    _ocr_cleanup_task.add_done_callback(_finish_pending_ocr_cleanup)
+
+
+async def cleanup_pending_ocr_images() -> None:
+    """Wait for bounded retries and make one final cleanup attempt at shutdown."""
+    task = _ocr_cleanup_task
+    if task is not None and not task.done():
+        await asyncio.shield(task)
+    _retry_pending_ocr_image_cleanup()
+
+
+
+async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
+    """Keep the OCR gate until the worker finishes, including cancellation."""
+    _retry_pending_ocr_image_cleanup()
+    if not _ocr_gate.acquire(blocking=False):
+        logger.warning("Skipping OCR while another OCR task is running")
+        return None
+
+    worker_started = threading.Event()
+    gate_released = threading.Event()
+    gate_release_guard = threading.Lock()
+
+    def release_gate_once() -> None:
+        with gate_release_guard:
+            if gate_released.is_set():
+                return
+            gate_released.set()
+        _ocr_gate.release()
+
+    def run_ocr_and_release():
+        worker_started.set()
+        try:
+            return extract_schedule_from_image(image_path)
+        finally:
+            release_gate_once()
+
+    worker_coro = None
+    try:
+        worker_coro = to_thread(run_ocr_and_release)
+        worker_task = asyncio.create_task(worker_coro)
+    except BaseException:
+        close = getattr(worker_coro, "close", None)
+        if close is not None:
+            close()
+        release_gate_once()
+        raise
+
+    try:
+        return await asyncio.shield(worker_task)
+    except asyncio.CancelledError:
+        # Do not let the caller remove the image while the worker may still use it.
+        try:
+            while not worker_task.done():
+                try:
+                    await asyncio.shield(worker_task)
+                except asyncio.CancelledError:
+                    # Repeated request cancellation must not detach the thread.
+                    continue
+            worker_task.result()
+        except asyncio.CancelledError:
+            # The worker task itself was cancelled; preserve request cancellation.
+            pass
+        except Exception:
+            logger.error("OCR worker failed while cancellation was pending", exc_info=True)
+        finally:
+            if not worker_started.is_set():
+                release_gate_once()
+        raise
+    except BaseException:
+        if not worker_started.is_set():
+            release_gate_once()
+        raise
+
+
+def _is_cacheable_ocr_result(value) -> bool:
+    """Кешувати лише структурно коректні результати OCR."""
+    if not isinstance(value, dict):
+        return False
+
+    if value.get("type") == "NO_OUTAGES":
+        return (
+            isinstance(value.get("groups"), dict)
+            and value["groups"] == {}
+            and value.get("date") is None
+            and isinstance(value.get("confidence"), dict)
+        )
+
+    date = value.get("date")
+    groups = value.get("groups")
+
+    if date is not None and not isinstance(date, str):
+        return False
+    if not isinstance(groups, dict):
+        return False
+
+    return bool(date) or bool(groups)
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -253,25 +427,39 @@ def merge_date(ocr_date: Optional[str], post_date: Optional[str]) -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def is_planned_outage_active(parsed: dict, now: Optional[datetime] = None) -> bool:
+def is_planned_outage_active(
+    parsed: dict,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return whether a planned outage has a valid, non-expired schedule."""
     if parsed.get("type") != "PLANNED_OUTAGE":
         return True
 
     date = parsed.get("date")
     intervals = parsed.get("intervals") or []
-    if not date or not intervals:
-        return True
 
-    now = now or datetime.now()
+    if not isinstance(date, str) or not date or not intervals:
+        return False
+
+    try:
+        schedule_date = datetime.fromisoformat(date).date()
+    except ValueError:
+        return False
+
+    current = now or datetime.now()
     latest_end = None
 
     for interval in intervals:
+        if not isinstance(interval, dict):
+            continue
+
         to_time = interval.get("to_time")
-        if not to_time:
+        if not isinstance(to_time, str) or not to_time:
             continue
 
         try:
-            end_at = datetime.fromisoformat(f"{date}T{to_time}:00")
+            end_time = datetime.strptime(to_time, "%H:%M").time()
+            end_at = datetime.combine(schedule_date, end_time)
         except ValueError:
             continue
 
@@ -279,10 +467,18 @@ def is_planned_outage_active(parsed: dict, now: Optional[datetime] = None) -> bo
             latest_end = end_at
 
     if latest_end is None:
-        return True
+        return False
 
-    return latest_end >= now
+    return latest_end >= current
 
+def is_status_current(status: dict | PowerStatus) -> bool:
+    """Reject planned-outage statuses without a valid, active schedule."""
+    payload = (
+        status.model_dump()
+        if isinstance(status, PowerStatus)
+        else status
+    )
+    return is_planned_outage_active(payload)
 
 def is_schedule_interval_active(
     date: Optional[str], interval: str, now: Optional[datetime] = None
@@ -344,15 +540,9 @@ def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]
 
     raw_groups = ocr.get("groups", {})
     if not raw_groups:
-        if not ocr.get("date"):
-            return None
-
-        return {
-            "type": "DAILY_STATUS",
-            "message": "Відключень не заплановано",
-            "date": ocr["date"],
-            "confidence": _overall_confidence(ocr.get("confidence", 0.8)),
-        }
+        # Порожній результат OCR не підтверджує відсутність відключень.
+        # DAILY_STATUS повертаємо лише для явного типу NO_OUTAGES вище.
+        return None
 
     return {
         "type": "GROUP_SCHEDULE",
@@ -654,7 +844,7 @@ def build_my_loe_status(lookup: Optional[dict]) -> dict:
 @router.get("/status", response_model=PowerStatus, tags=["outages"])
 async def get_power_status():
     cached = await _redis_store.get_json("status:power")
-    if isinstance(cached, dict):
+    if isinstance(cached, dict) and is_status_current(cached):
         return PowerStatus(**cached)
 
     lock = get_status_refresh_lock()
@@ -665,15 +855,19 @@ async def get_power_status():
         )
     except asyncio.TimeoutError as exc:
         fallback = load_fallback_status()
-        if fallback is not None:
+        if fallback is not None and is_status_current(fallback):
             logger.warning("Serving last known power status while refresh is busy")
             return fallback
-        raise HTTPException(status_code=503, detail="Power status refresh timed out") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Power status refresh timed out",
+        ) from exc
 
     try:
         cached = await _redis_store.get_json("status:power")
-        if isinstance(cached, dict):
+        if isinstance(cached, dict) and is_status_current(cached):
             return PowerStatus(**cached)
+
         try:
             result = await asyncio.wait_for(
                 _fetch_power_status(),
@@ -681,9 +875,13 @@ async def get_power_status():
             )
         except (httpx.HTTPError, asyncio.TimeoutError, StatusRefreshUnavailable) as exc:
             fallback = load_fallback_status()
-            if fallback is not None:
-                logger.warning("Serving last known power status after refresh failure: %s", exc)
+            if fallback is not None and is_status_current(fallback):
+                logger.warning(
+                    "Serving last known power status after refresh failure: %s",
+                    exc,
+                )
                 return fallback
+
             if isinstance(exc, StatusRefreshUnavailable):
                 result = build_daily_status()
             else:
@@ -691,13 +889,13 @@ async def get_power_status():
                     status_code=503,
                     detail="Power status refresh timed out",
                 ) from exc
+
         await _redis_store.set_json(
             "status:power", result.model_dump(), config.STATUS_CACHE_TTL_SECONDS
         )
         return result
     finally:
         lock.release()
-
 
 def build_daily_status() -> PowerStatus:
     return PowerStatus(
@@ -739,28 +937,47 @@ async def _fetch_power_status():
             return save_status(parsed_text)
 
         try:
-            if not post.get("image"):
+            image_url = post.get("image")
+            if not image_url:
                 continue
 
-            image_path = await download_image(post["image"])
-            try:
-                ocr = await asyncio.to_thread(extract_schedule_from_image, image_path)
-                if not ocr:
-                    continue
+            post_id = post.get("post_id")
+            cache_key = (
+                stable_key("ocr:v1", f"{post_id}\n{image_url}")
+                if isinstance(post_id, str) and post_id
+                else None
+            )
 
-                parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
-                if not parsed_image:
-                    continue
-                valid_result = True
-                if not is_group_schedule_active(parsed_image):
-                    continue
+            ocr = None
+            if cache_key:
+                cached_ocr = await _redis_store.get_json(cache_key)
+                if _is_cacheable_ocr_result(cached_ocr):
+                    ocr = cached_ocr
+                    logger.debug("Using cached OCR for Telegram post %s", post_id)
 
-                return save_status(parsed_image)
-            finally:
+            if ocr is None:
+                image_path = await download_image(image_url)
                 try:
-                    os.unlink(image_path)
-                except FileNotFoundError:
-                    pass
+                    ocr = await extract_schedule_with_gate(image_path)
+                finally:
+                    _remove_ocr_image(image_path)
+
+                if cache_key and _is_cacheable_ocr_result(ocr):
+                    await _redis_store.set_json(
+                        cache_key, ocr, OCR_CACHE_TTL_SECONDS
+                    )
+
+            if not ocr:
+                continue
+
+            parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
+            if not parsed_image:
+                continue
+            valid_result = True
+            if not is_group_schedule_active(parsed_image):
+                continue
+
+            return save_status(parsed_image)
 
         except Exception as e:
             logger.error("OCR error: %s", e, exc_info=True)
@@ -859,6 +1076,7 @@ def save_status(parsed: dict) -> PowerStatus:
     _status_cache = status
     _status_cache_time = time.time()
 
+    tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(
             dir=config.DATA_DIR,
@@ -868,7 +1086,16 @@ def save_status(parsed: dict) -> PowerStatus:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(status, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, FALLBACK_FILE)
+        tmp_path = None
     except OSError:
         logger.warning("Failed to persist status to %s", FALLBACK_FILE)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("Failed to remove temporary status file %s", tmp_path)
 
     return PowerStatus(**status)

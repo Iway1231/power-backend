@@ -43,12 +43,15 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
         calls.append((function, args))
         return function(*args)
 
-    monkeypatch.setattr(api.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(api, "to_thread", fake_to_thread)
 
     result = await api._fetch_power_status()
 
     assert result["type"] == "GROUP_SCHEDULE"
-    assert calls == [(api.extract_schedule_from_image, ("image.jpg",))]
+    assert len(calls) == 1
+    worker, args = calls[0]
+    assert args == ()
+    assert worker.__name__ == "run_ocr_and_release"
 
 
 @pytest.mark.asyncio
@@ -113,7 +116,7 @@ async def test_power_status_restores_last_status_after_upstream_failure(monkeypa
     assert result.message == "saved"
 
 
-def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_path):
+def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_path, test_app):
     fallback_file = tmp_path / "last_status.json"
     fallback_file.write_text(
         '{"city":"Новояворівськ","operator":"Нафтогаз Тепло",'
@@ -130,7 +133,70 @@ def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_pa
 
     monkeypatch.setattr(api, "_fetch_power_status", timeout_fetch)
 
-    response = TestClient(app).get("/api/v1/status")
+    response = TestClient(test_app).get("/api/v1/status")
 
     assert response.status_code == 200
     assert response.json()["message"] == "saved"
+
+@pytest.mark.asyncio
+async def test_stale_planned_outage_in_redis_is_not_returned(monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "FALLBACK_FILE", tmp_path / "missing.json")
+    monkeypatch.setattr(api, "_status_cache", None)
+    monkeypatch.setattr(api, "_status_cache_time", 0)
+
+    stale_status = {
+        "city": "Новояворівськ",
+        "operator": "Нафтогаз Тепло",
+        "type": "PLANNED_OUTAGE",
+        "message": "Тимчасове припинення електропостачання",
+        "groups": {},
+        "intervals": [{"from_time": "09:00", "to_time": "12:00"}],
+        "date": None,
+        "updatedAt": "2026-10-17T00:00:00",
+        "confidence": 1.0,
+    }
+
+    calls = 0
+
+    async def fake_get_json(key):
+        nonlocal calls
+        calls += 1
+        return stale_status if calls == 1 else None
+
+    async def fail_fetch():
+        raise httpx.ConnectError("upstream offline")
+
+    monkeypatch.setattr(api._redis_store, "get_json", fake_get_json)
+    monkeypatch.setattr(api, "_fetch_power_status", fail_fetch)
+
+    with pytest.raises(Exception):
+        await api.get_power_status()
+
+
+@pytest.mark.asyncio
+async def test_stale_planned_outage_fallback_is_not_returned(monkeypatch, tmp_path):
+    fallback_file = tmp_path / "last_status.json"
+    fallback_file.write_text(
+        '{"city":"Новояворівськ","operator":"Нафтогаз Тепло",'
+        '"type":"PLANNED_OUTAGE","message":"stale",'
+        '"groups":{},"intervals":[{"from_time":"09:00","to_time":"12:00"}],'
+        '"date":null,"updatedAt":"2026-10-17T00:00:00","confidence":1.0}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(api, "FALLBACK_FILE", fallback_file)
+    monkeypatch.setattr(api, "_status_cache", None)
+    monkeypatch.setattr(api, "_status_cache_time", 0)
+    monkeypatch.setattr(
+        api._redis_store,
+        "get_json",
+        lambda key: asyncio.sleep(0, result=None),
+    )
+
+    async def fail_fetch():
+        raise httpx.ConnectError("upstream offline")
+
+    monkeypatch.setattr(api, "_fetch_power_status", fail_fetch)
+
+    with pytest.raises(Exception):
+        await api.get_power_status()

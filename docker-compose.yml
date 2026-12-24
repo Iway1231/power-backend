@@ -19,8 +19,9 @@ services:
       LOG_FORMAT: json
       DATA_DIR: /app/data
       REDIS_URL: redis://redis:6379/0
+      OMP_THREAD_LIMIT: "1"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - power_data:/app/data
     healthcheck:

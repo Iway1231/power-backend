@@ -105,15 +105,31 @@ def extract_entity_targets(text: str) -> list[dict]:
         return []
 
     normalized_text = normalize_name(text)
+    normalized_text = re.sub(r"\bж\s+м\s+", "", normalized_text)
+
     targets: list[dict] = []
     for address in list_naftogaz_addresses():
         if address.get("type") not in {"settlement", "residential_area"}:
             continue
-        name = address.get("name") or ""
-        if normalize_name(name) not in normalized_text:
+
+        original_name = address.get("name") or ""
+        name = normalize_name(original_name)
+        name = re.sub(r"^(?:житловий масив|ж\s+м)\s+", "", name).strip()
+
+        if not name or not re.search(
+            r"(?<!\w)" + re.escape(name) + r"(?!\w)",
+            normalized_text,
+        ):
             continue
-        targets.append({"type": address["type"], "name": name, "group": address["group"]})
+
+        targets.append({
+            "type": address["type"],
+            "name": original_name,
+            "group": address["group"],
+        })
+
     return targets
+
 
 
 def address_matches(

@@ -1,9 +1,11 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api import API_V1_PREFIX, router
+from app.api import API_V1_PREFIX, cleanup_pending_ocr_images, router
 from app.config import SETTINGS, Settings
 from app.errors import register_exception_handlers
 from app.logging_config import configure_logging
@@ -23,6 +25,14 @@ OPENAPI_TAGS = [
 ]
 
 
+@asynccontextmanager
+async def lifespan(_application):
+    try:
+        yield
+    finally:
+        await cleanup_pending_ocr_images()
+
+
 def create_app(settings: Settings = SETTINGS) -> FastAPI:
     configure_logging(settings.log_level, settings.log_format)
 
@@ -40,6 +50,7 @@ def create_app(settings: Settings = SETTINGS) -> FastAPI:
             "name": "MIT",
             "identifier": "MIT",
         },
+        lifespan=lifespan,
         openapi_tags=OPENAPI_TAGS,
         debug=settings.debug,
     )
