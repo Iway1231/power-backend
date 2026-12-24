@@ -230,19 +230,39 @@ def _slot_at(intervals: List[Interval], moment: int) -> Optional[Interval]:
 
 
 def apply_schedule_updates(
-    groups: Dict[str, List[str]], updates: List[dict]
+    groups: Dict[str, List[str]], updates: List[dict], now: int = 0
 ) -> Dict[str, List[str]]:
-    """Return outage hours per group after replaying updates, oldest first."""
+    """Return outage hours per group after replaying updates, oldest first.
+
+    A group missing from ``groups`` could not be read from the image. It stays
+    missing in the result unless the updates tell its state at ``now``, given in
+    minutes since midnight.
+    """
     planned: Schedule = {}
     for group in GROUP_ORDER:
         parsed = [_parse_interval(value) for value in groups.get(group, [])]
         planned[group] = _merge([item for item in parsed if item is not None])
 
     current: Schedule = {group: list(intervals) for group, intervals in planned.items()}
+    # Hours for which nobody knows whether the group has power.
+    unread: Schedule = {group: [] if group in groups else [(0, DAY_END)] for group in GROUP_ORDER}
+    unknown: Schedule = {group: list(intervals) for group, intervals in unread.items()}
     for update in updates:
         for operation in update["operations"]:
             _apply(operation, planned, current)
-    return {group: [_format(item) for item in current[group]] for group in GROUP_ORDER}
+            if operation["kind"] in (CANCEL_ALL, RESTORE):
+                _apply(operation, unread, unknown)
+            else:
+                # A post that names a group is the best source about it.
+                for group in operation["groups"]:
+                    unknown[group] = []
+
+    moment = min(now, DAY_END - 1)
+    return {
+        group: [_format(item) for item in current[group]]
+        for group in GROUP_ORDER
+        if not any(start <= moment < end for start, end in unknown[group])
+    }
 
 
 def _restore(planned: Schedule, current: Schedule, start: int, end: int = DAY_END) -> None:

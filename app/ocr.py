@@ -26,6 +26,12 @@ MIN_GROUPS_FOR_SCHEDULE = 6
 # Scales for reading a tile again when its time ranges look garbled.
 REREAD_SCALES = (3, 4)
 
+# Tiles of groups without outages say "Електроенергія є" on a light blue card.
+POWER_ON_RE = re.compile(r"нергія\s+[єеe]\b")
+POWER_ON_COLOR = ((90, 15, 215), (112, 70, 255))
+# The card covers about 60-75% of its tile. A neighbour's card can cover about 25%.
+POWER_ON_MIN_SHARE = 0.4
+
 # Extra OpenMP threads cost much more CPU time than they save on small images.
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
@@ -80,11 +86,16 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     tiles = split_tiles(img)
     texts = reread_doubtful_tiles(tiles, ocr_tiles(tiles))
 
+    # The color alone means nothing on an image that is not a schedule.
+    is_schedule = any(extract_intervals(text) or POWER_ON_RE.search(text) for text in texts)
+
+    # A group without outages gets an empty list. A group that could not be read
+    # is left out, so that it is never reported as having power.
     groups: Dict[str, List[str]] = {}
-    for group, text in zip(GROUP_ORDER, texts, strict=True):
+    for group, tile, text in zip(GROUP_ORDER, tiles, texts, strict=True):
         intervals = extract_intervals(text)
 
-        if intervals:
+        if intervals or (is_schedule and shows_power_on(tile, text)):
             groups[group] = intervals
 
         logger.debug("[OCR] %s: %s", group, intervals)
@@ -92,7 +103,8 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
 
     # Reading the full page is the most expensive single step, so skip it when
     # the tiles already show a schedule.
-    notice_day = detect_no_outages(img) if len(groups) < MIN_GROUPS_FOR_SCHEDULE else None
+    groups_with_outages = sum(1 for intervals in groups.values() if intervals)
+    notice_day = detect_no_outages(img) if groups_with_outages < MIN_GROUPS_FOR_SCHEDULE else None
     if notice_day:
         return {
             "groups": {},
@@ -104,6 +116,9 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
 
     date = extract_date_strict(img)
     groups = restore_rows(groups)
+    unread = [group for group in GROUP_ORDER if group not in groups]
+    if groups and unread:
+        logger.warning("Schedule groups could not be read: %s", ", ".join(unread))
 
     date_confidence = 1.0 if date else 0.0
     groups_confidence = 0.9 if groups else 0.5
@@ -241,13 +256,23 @@ def is_doubtful_text(text: str) -> bool:
     return False
 
 
+def shows_power_on(tile: np.ndarray, text: str) -> bool:
+    """Return whether a tile clearly says that its group has no outages."""
+    if extract_intervals(text) or is_doubtful_text(text):
+        return False
+    if POWER_ON_RE.search(text):
+        return True
+    mask = cv2.inRange(cv2.cvtColor(tile, cv2.COLOR_BGR2HSV), *POWER_ON_COLOR)
+    return bool(np.count_nonzero(mask) >= POWER_ON_MIN_SHARE * mask.size)
+
+
 def has_usual_minutes(interval: str) -> bool:
     """Schedules use round minutes, and 23:59 for the end of the day."""
     return all(time == "23:59" or int(time.split(":")[1]) % 5 == 0 for time in interval.split("-"))
 
 
 def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str]:
-    """Read only the tiles with a garbled time range again, at larger scales.
+    """Read only the garbled or unreadable tiles again, at larger scales.
 
     A new reading is used only when it is clean and keeps every interval that
     was already read reliably. Otherwise the first reading stays.
@@ -255,8 +280,17 @@ def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str
     if not any(extract_intervals(text) for text in texts):
         return texts  # Not a schedule, so there is nothing to repair.
 
+    def is_unread(index: int, text: str) -> bool:
+        return not extract_intervals(text) and not shows_power_on(tiles[index], text)
+
     result = list(texts)
-    doubtful = [index for index, text in enumerate(texts) if is_doubtful_text(text)]
+    unread = {index for index, text in enumerate(texts) if is_unread(index, text)}
+    if len(texts) - len(unread) < MIN_GROUPS_FOR_SCHEDULE:
+        # Mostly unreadable, so a large and slow second pass is not worth it.
+        unread = set()
+    doubtful = [
+        index for index, text in enumerate(texts) if index in unread or is_doubtful_text(text)
+    ]
     for scale in REREAD_SCALES:
         if not doubtful:
             break
@@ -264,7 +298,9 @@ def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str
         unresolved = []
         for index, new_text in zip(doubtful, new_texts, strict=True):
             reliable = {i for i in extract_intervals(texts[index]) if has_usual_minutes(i)}
-            if not is_doubtful_text(new_text) and reliable <= set(extract_intervals(new_text)):
+            intervals = set(extract_intervals(new_text))
+            says_something = intervals or POWER_ON_RE.search(new_text)
+            if says_something and not is_doubtful_text(new_text) and reliable <= intervals:
                 result[index] = new_text
             else:
                 unresolved.append(index)

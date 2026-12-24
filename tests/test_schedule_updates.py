@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app import api
+from app.config import GROUP_ORDER
+from app.models import PowerStatus
 from app.parser import parse_power_text
 from app.schedule_updates import apply_schedule_updates, parse_schedule_update
 
@@ -273,7 +275,17 @@ EMERGENCY_POST = {
     "image": None,
     "published_at": "2026-12-24T10:53:30+00:00",
 }
-SCHEDULE = {"groups": {"1.1": ["16:00-20:00"], "2.1": ["08:00-12:00"]}, "date": DAY}
+SCHEDULE = {
+    "groups": {
+        **{group: [] for group in GROUP_ORDER},
+        "1.1": ["16:00-20:00"],
+        "2.1": ["08:00-12:00"],
+    },
+    "date": DAY,
+}
+HOURS = {"1.1": ["16:00-20:00"], "2.1": ["08:00-12:00"]}
+# Only group 1.1 was read from this image.
+PARTLY_READ = {"groups": {"1.1": ["16:00-20:00"]}, "date": DAY}
 
 
 def text_post(published_at, text):
@@ -332,7 +344,7 @@ def test_emergency_is_shown_next_to_the_schedule(channel):
     status = channel([IMAGE_POST, EMERGENCY_POST], "12:55")
 
     assert status["type"] == "GROUP_SCHEDULE"
-    assert outages(status) == SCHEDULE["groups"]
+    assert outages(status) == HOURS
     mine = api.build_my_naftogaz_status(status, "1.1", now=local(f"{DAY}T12:55"))
     assert mine["outages"] == ["13:00-14:00", "16:00-20:00"]
     other = api.build_my_naftogaz_status(status, "3.1", now=local(f"{DAY}T12:55"))
@@ -340,7 +352,7 @@ def test_emergency_is_shown_next_to_the_schedule(channel):
 
     later = channel([IMAGE_POST, EMERGENCY_POST], "17:00")
 
-    assert outages(later) == SCHEDULE["groups"]
+    assert outages(later) == HOURS
     assert not later["intervals"]
 
 
@@ -368,7 +380,7 @@ def test_new_image_replaces_earlier_updates(channel):
     cancel = text_post(f"{DAY}T06:00:00+00:00", "⚡️ відміна всіх обмежень по ГПВ.")
     new_image = {**IMAGE_POST, "published_at": f"{DAY}T07:00:00+00:00"}
 
-    assert outages(channel([cancel, new_image], "09:30")) == SCHEDULE["groups"]
+    assert outages(channel([cancel, new_image], "09:30")) == HOURS
 
 
 def test_updates_use_the_saved_schedule_when_ocr_fails(channel):
@@ -383,7 +395,7 @@ def test_updates_use_the_saved_schedule_when_ocr_fails(channel):
 def test_captioned_schedule_image_is_read(channel):
     post = {**IMAGE_POST, "text": "Графік погодинних відключень на завтра. Можливі зміни."}
 
-    assert outages(channel([post], "07:00")) == SCHEDULE["groups"]
+    assert outages(channel([post], "07:00")) == HOURS
 
 
 def test_unrelated_and_old_images_are_not_downloaded(channel):
@@ -413,6 +425,58 @@ def test_unknown_post_keeps_the_schedule_and_is_logged_once(channel, caplog):
     unknown = text_post(f"{DAY}T06:00:00+00:00", "Графік ГПВ може змінитися з 10:00.")
 
     for _ in range(2):
-        assert outages(channel([IMAGE_POST, unknown], "08:30")) == SCHEDULE["groups"]
+        assert outages(channel([IMAGE_POST, unknown], "08:30")) == HOURS
 
     assert sum("was not understood" in message for message in caplog.messages) == 1
+
+
+def states(status, *groups):
+    return [status["groups"][group]["status"] for group in groups]
+
+
+def test_groups_that_were_not_read_are_unknown(channel):
+    status = channel([IMAGE_POST], "09:00", ocr=PARTLY_READ)
+
+    assert states(status, "1.1", "1.2", "6.2") == ["OFF", "UNKNOWN", "UNKNOWN"]
+    PowerStatus(**status)
+
+
+def test_emergency_is_shown_for_a_group_that_was_not_read(channel):
+    status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=PARTLY_READ)
+
+    mine = api.build_my_naftogaz_status(status, "1.2", now=local(f"{DAY}T12:55"))
+    assert (mine["status"], mine["outages"]) == ("OFF", ["13:00-14:00"])
+
+
+def test_text_post_tells_the_state_of_the_groups_it_names(channel):
+    # Published at 11:00 Kyiv time.
+    post = text_post(
+        f"{DAY}T09:00:00+00:00",
+        "⚡️ з 11:00 вводяться ГПВ у розмірі 1,5 черги; 🔴 з 11:00 будуть відключені групи 3.1 і 4.1.",
+    )
+
+    status = channel([IMAGE_POST, post], "11:05", ocr=PARTLY_READ)
+
+    assert states(status, "3.1", "4.1", "3.2") == ["OFF", "OFF", "UNKNOWN"]
+
+
+def test_unread_groups_have_power_only_while_limits_are_cancelled(channel):
+    cancel = text_post(f"{DAY}T06:00:00+00:00", "⚡️ відміна всіх обмежень по ГПВ.")
+    restart = text_post(
+        f"{DAY}T08:00:00+00:00",
+        "⚡️ з 11:00 будуть задіяні всі відключення по ГПВ згідно з графіком на сьогодні.",
+    )
+
+    assert states(channel([IMAGE_POST, cancel], "08:30", ocr=PARTLY_READ), "1.2") == ["ON"]
+    posts = [IMAGE_POST, cancel, restart]
+    assert states(channel(posts, "10:30", ocr=PARTLY_READ), "1.2") == ["ON"]
+    assert states(channel(posts, "11:00", ocr=PARTLY_READ), "1.2") == ["UNKNOWN"]
+
+
+def test_every_group_is_known_after_a_no_outages_notice_and_an_update(channel):
+    notice = {"type": "NO_OUTAGES", "day": "tomorrow", "groups": {}, "date": None}
+    post = text_post(f"{DAY}T09:00:00+00:00", "⚡️ з 11:00 відключаємо групу 3.1 по ГПВ.")
+
+    status = channel([IMAGE_POST, post], "11:05", ocr=notice)
+
+    assert states(status, "3.1", "3.2") == ["OFF", "ON"]

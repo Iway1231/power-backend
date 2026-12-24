@@ -141,7 +141,9 @@ def test_missing_page_is_an_error_instead_of_shifted_groups(monkeypatch):
 def test_full_page_is_read_only_without_a_clear_schedule(monkeypatch, found, full_page_reads):
     texts = ["08:00 по 12:00"] * found + [""] * (12 - found)
     reads = []
-    monkeypatch.setattr(ocr, "ocr_tiles", lambda tiles: texts)
+    monkeypatch.setattr(
+        ocr, "ocr_tiles", lambda tiles, scale=2: texts if scale == 2 else [""] * len(tiles)
+    )
     monkeypatch.setattr(ocr, "detect_no_outages", lambda img: bool(reads.append(1)))
     monkeypatch.setattr(ocr, "extract_date_strict", lambda img: "2026-01-18")
 

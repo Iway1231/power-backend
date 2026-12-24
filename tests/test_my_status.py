@@ -42,10 +42,24 @@ def test_my_naftogaz_status_for_group_schedule_outage():
     }
 
 
-def test_my_naftogaz_status_for_group_schedule_without_outage():
+def test_my_naftogaz_status_is_unknown_for_a_group_that_was_not_read():
     status = {
         "type": "GROUP_SCHEDULE",
         "groups": build_group_state({"2.1": ["08:00-12:00"]}),
+        "date": "2026-06-07",
+    }
+
+    result = build_my_naftogaz_status(status, "2.2")
+
+    assert (result["status"], result["has_outage"]) == ("UNKNOWN", None)
+    assert (result["outages"], result["date"]) == ([], "2026-06-07")
+    assert "2.2" in result["subtitle"]
+
+
+def test_my_naftogaz_status_for_group_schedule_without_outage():
+    status = {
+        "type": "GROUP_SCHEDULE",
+        "groups": build_group_state({"2.1": ["08:00-12:00"], "2.2": []}),
         "date": "2026-06-07",
     }
 
