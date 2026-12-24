@@ -14,7 +14,7 @@ from app.config import GROUP_ORDER
 
 logger = logging.getLogger(__name__)
 
-TESSERACT_TIMEOUT_SECONDS = 20
+TESSERACT_TIMEOUT_SECONDS = 80
 
 _LOCAL_TESSERACT = Path(__file__).resolve().parent.parent / "tesseract.exe"
 if _LOCAL_TESSERACT.exists():
@@ -63,25 +63,31 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     if img is None:
         return None
 
+    date = extract_date_strict(img)
+
     if detect_no_outages(img):
         return {
             "groups": {},
-            "date": None,
-            "confidence": {"date": 0.0, "groups": 0.9},
+            "date": date,
+            "confidence": {"date": 1.0 if date else 0.0, "groups": 0.9},
             "type": "NO_OUTAGES",
         }
 
-    date = extract_date_strict(img)
-
-    tiles = split_tiles(img)
+    tiles, grid_verified = _split_tiles_with_verified_grid(img)
     groups: Dict[str, List[str]] = {}
+    recognized_groups = []
 
     for idx, tile in enumerate(tiles):
+        if idx >= len(GROUP_ORDER):
+            break
         group = GROUP_ORDER[idx]
         text = ocr_tile(tile)
         intervals = extract_intervals(text)
 
-        if intervals:
+        # Empty schedules require both a verified queue cell and explicit
+        # positive evidence that electricity is available in that cell.
+        if _tile_recognizes_group(text, group, tile, grid_verified, intervals):
+            recognized_groups.append(group)
             groups[group] = intervals
 
         logger.debug("[OCR] %s: %s", group, intervals)
@@ -90,10 +96,11 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     groups = restore_rows(groups)
 
     date_confidence = 1.0 if date else 0.0
-    groups_confidence = 0.9 if groups else 0.5
+    groups_confidence = len(recognized_groups) / len(GROUP_ORDER)
 
     return {
         "groups": groups,
+        "recognized_groups": recognized_groups,
         "date": date,
         "confidence": {
             "date": date_confidence,
@@ -186,6 +193,52 @@ def extract_intervals(text: str) -> List[str]:
     return sorted(found)
 
 
+def _tile_identifies_group(text: str, group: str) -> bool:
+    major, minor = group.split(".")
+    return re.search(rf"(?<!\d){major}\s*[.,]\s*{minor}(?!\d)", text) is not None
+
+
+def _tile_reports_no_outages(text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", text.lower()).strip()
+    return any(
+        phrase in normalized
+        for phrase in (
+            "електроенергія є",
+            "відключень не заплановано",
+            "відключень не буде",
+            "без відключень",
+        )
+    )
+
+
+def _tile_recognizes_group(
+    text: str,
+    group: str,
+    tile: np.ndarray,
+    grid_verified: bool,
+    intervals: List[str],
+) -> bool:
+    identified = grid_verified or _tile_identifies_group(text, group)
+    if not identified:
+        return False
+    return bool(intervals) or _tile_reports_no_outages(text) or (
+        grid_verified and _tile_has_no_outages_fill(tile)
+    )
+
+
+def _tile_has_no_outages_fill(tile: np.ndarray) -> bool:
+    """Recognize the template's light-blue ON card background in a clear patch."""
+    height, width = tile.shape[:2]
+    patch = tile[int(height * 0.55) : int(height * 0.9), int(width * 0.65) : int(width * 0.9)]
+    if patch.size == 0:
+        return False
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    hue = float(np.median(hsv[:, :, 0]))
+    saturation = float(np.median(hsv[:, :, 1]))
+    value = float(np.median(hsv[:, :, 2]))
+    return 85 <= hue <= 115 and saturation >= 20 and value >= 180
+
+
 def fix_time(h: str, m: str) -> Optional[str]:
     try:
         h = int(h)
@@ -224,6 +277,88 @@ def _time_to_minutes(value: str) -> Optional[int]:
 
 
 def split_tiles(img: np.ndarray) -> List[np.ndarray]:
+    return _split_tiles_with_verified_grid(img)[0]
+
+
+def _split_tiles_with_verified_grid(img: np.ndarray) -> tuple[List[np.ndarray], bool]:
+    h, w, _ = img.shape
+    label_rows = _find_group_label_rows(img)
+    if label_rows is not None:
+        tiles = []
+        for row_idx, row in enumerate(label_rows):
+            body_start = max(y + height for _x, y, _width, height in row)
+            body_end = (
+                min(y for _x, y, _width, _height in label_rows[row_idx + 1])
+                if row_idx < len(label_rows) - 1
+                else h
+            )
+            if body_end <= body_start:
+                break
+            tiles.extend(
+                [
+                    img[body_start:body_end, : w // 2],
+                    img[body_start:body_end, w // 2 :],
+                ]
+            )
+        if len(tiles) == len(GROUP_ORDER):
+            return tiles, True
+
+    return _split_tiles_by_fixed_grid(img), False
+
+
+def _find_group_label_rows(
+    img: np.ndarray,
+) -> Optional[List[List[tuple[int, int, int, int]]]]:
+    h, w, _ = img.shape
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    # The template uses dark blue queue labels on either gray or light-blue
+    # cards. Filtering by value separates the labels from light-blue cards.
+    mask = cv2.inRange(hsv, (85, 80, 30), (135, 255, 210))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    boxes = []
+    for contour in contours:
+        if cv2.contourArea(contour) < 300:
+            continue
+        x, y, box_w, box_h = cv2.boundingRect(contour)
+        if y < h * 0.1 or not (35 <= box_w <= 100 and 20 <= box_h <= 70):
+            continue
+        boxes.append((x, y, box_w, box_h))
+
+    boxes.sort(key=lambda box: (box[1] + box[3] / 2, box[0]))
+    rows: List[List[tuple[int, int, int, int]]] = []
+    row_centers: List[float] = []
+    row_tolerance = h * 0.025
+    for box in boxes:
+        center_y = box[1] + box[3] / 2
+        if not rows or abs(center_y - row_centers[-1]) > row_tolerance:
+            rows.append([box])
+            row_centers.append(center_y)
+        else:
+            rows[-1].append(box)
+
+    if len(rows) != 6 or any(len(row) != 2 for row in rows):
+        return None
+
+    rows = [sorted(row, key=lambda box: box[0]) for row in rows]
+    left_centers = [row[0][0] + row[0][2] / 2 for row in rows]
+    right_centers = [row[1][0] + row[1][2] / 2 for row in rows]
+    if not (
+        all(center < w * 0.25 for center in left_centers)
+        and all(center > w * 0.45 for center in right_centers)
+        and max(left_centers) - min(left_centers) < w * 0.08
+        and max(right_centers) - min(right_centers) < w * 0.08
+    ):
+        return None
+
+    row_gaps = [row_centers[idx + 1] - row_centers[idx] for idx in range(5)]
+    if any(not h * 0.1 < gap < h * 0.18 for gap in row_gaps):
+        return None
+
+    return rows
+
+
+def _split_tiles_by_fixed_grid(img: np.ndarray) -> List[np.ndarray]:
     h, w, _ = img.shape
     grid = img[int(h * 0.17) : h, 0:w]
     gh, gw, _ = grid.shape

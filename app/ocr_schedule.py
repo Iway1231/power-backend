@@ -20,7 +20,7 @@ GROUPS = [
     ["6.1", "6.2"],
 ]
 
-TESSERACT_TIMEOUT_SECONDS = 20
+TESSERACT_TIMEOUT_SECONDS = 80
 
 TIME_RANGE = re.compile(r"(\d{1,2}:\d{2})\s*по\s*(\d{1,2}:\d{2})")
 

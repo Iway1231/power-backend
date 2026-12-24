@@ -1,12 +1,6 @@
 import pytest
-from fastapi.testclient import TestClient
 
 from app.api import build_mobile_home_response, get_mobile_home
-
-
-@pytest.fixture
-def client(test_app):
-    return TestClient(test_app)
 
 
 def test_build_mobile_home_response_for_electricity_and_water():
@@ -110,8 +104,10 @@ async def test_get_mobile_home_can_skip_water(monkeypatch):
     assert [section["id"] for section in result["sections"]] == ["electricity"]
 
 
-def test_mobile_home_route_validates_operator_length(client):
-    response = client.get("/api/v1/mobile/home?operator=x")
+@pytest.mark.asyncio
+async def test_mobile_home_route_validates_operator_length(test_app, asgi_client_factory):
+    async with asgi_client_factory(test_app) as client:
+        response = await client.get("/api/v1/mobile/home?operator=x")
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "validation_error"

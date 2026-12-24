@@ -1,10 +1,11 @@
+import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from app.middleware import RateLimitMiddleware, SecurityHeadersMiddleware
+from app.middleware import ApiKeyMiddleware, RateLimitMiddleware, SecurityHeadersMiddleware
 
 
-def test_security_headers_are_added():
+@pytest.mark.asyncio
+async def test_security_headers_are_added(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(SecurityHeadersMiddleware, production=True)
 
@@ -12,14 +13,16 @@ def test_security_headers_are_added():
     def root():
         return {"status": "ok"}
 
-    response = TestClient(application).get("/")
+    async with asgi_client_factory(application) as client:
+        response = await client.get("/")
 
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert "max-age=31536000" in response.headers["strict-transport-security"]
 
 
-def test_rate_limit_returns_429():
+@pytest.mark.asyncio
+async def test_rate_limit_returns_429(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(
         RateLimitMiddleware,
@@ -31,19 +34,17 @@ def test_rate_limit_returns_429():
     def root():
         return {"status": "ok"}
 
-    client = TestClient(application)
-    assert client.get("/").status_code == 200
-
-    response = client.get("/")
+    async with asgi_client_factory(application) as client:
+        assert (await client.get("/")).status_code == 200
+        response = await client.get("/")
 
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "rate_limit_exceeded"
     assert response.headers["retry-after"]
 
 
-def test_api_key_middleware_is_disabled_without_key():
-    from app.middleware import ApiKeyMiddleware
-
+@pytest.mark.asyncio
+async def test_api_key_middleware_is_disabled_without_key(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(ApiKeyMiddleware, api_key=None, required=False)
 
@@ -51,14 +52,14 @@ def test_api_key_middleware_is_disabled_without_key():
     def root():
         return {"status": "ok"}
 
-    response = TestClient(application).get("/")
+    async with asgi_client_factory(application) as client:
+        response = await client.get("/")
 
     assert response.status_code == 200
 
 
-def test_api_key_middleware_rejects_missing_or_invalid_key():
-    from app.middleware import ApiKeyMiddleware
-
+@pytest.mark.asyncio
+async def test_api_key_middleware_rejects_missing_or_invalid_key(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(ApiKeyMiddleware, api_key="secret", required=True)
 
@@ -66,16 +67,18 @@ def test_api_key_middleware_rejects_missing_or_invalid_key():
     def status():
         return {"status": "ok"}
 
-    client = TestClient(application)
+    async with asgi_client_factory(application) as client:
+        missing = await client.get("/status")
+        invalid = await client.get("/status", headers={"X-API-Key": "wrong"})
+        valid = await client.get("/status", headers={"X-API-Key": "secret"})
 
-    assert client.get("/status").status_code == 401
-    assert client.get("/status", headers={"X-API-Key": "wrong"}).status_code == 401
-    assert client.get("/status", headers={"X-API-Key": "secret"}).status_code == 200
+    assert missing.status_code == 401
+    assert invalid.status_code == 401
+    assert valid.status_code == 200
 
 
-def test_api_key_middleware_keeps_public_paths_open():
-    from app.middleware import ApiKeyMiddleware
-
+@pytest.mark.asyncio
+async def test_api_key_middleware_keeps_public_paths_open(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(
         ApiKeyMiddleware,
@@ -88,14 +91,14 @@ def test_api_key_middleware_keeps_public_paths_open():
     def health():
         return {"status": "ok"}
 
-    response = TestClient(application).get("/health")
+    async with asgi_client_factory(application) as client:
+        response = await client.get("/health")
 
     assert response.status_code == 200
 
 
-def test_api_key_middleware_reports_missing_required_configuration():
-    from app.middleware import ApiKeyMiddleware
-
+@pytest.mark.asyncio
+async def test_api_key_middleware_reports_missing_required_configuration(asgi_client_factory):
     application = FastAPI()
     application.add_middleware(ApiKeyMiddleware, api_key=None, required=True)
 
@@ -103,7 +106,8 @@ def test_api_key_middleware_reports_missing_required_configuration():
     def status():
         return {"status": "ok"}
 
-    response = TestClient(application).get("/status")
+    async with asgi_client_factory(application) as client:
+        response = await client.get("/status")
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "api_key_not_configured"

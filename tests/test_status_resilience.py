@@ -9,7 +9,7 @@ from datetime import datetime
 import httpx
 import pytest
 
-from app import api, image_loader, ocr
+from app import api, image_loader, ocr, ocr_schedule
 from app.models import PowerStatus
 
 
@@ -370,3 +370,33 @@ def test_tesseract_calls_have_process_timeout(monkeypatch):
     ocr.ocr_tile(np.zeros((8, 8, 3), dtype=np.uint8))
 
     assert passed["timeout"] == ocr.TESSERACT_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("simulated_duration_seconds", "should_timeout"),
+    [(10, False), (30, False), (60, False), (81, True)],
+)
+def test_ocr_behavior_at_timeout_boundaries(
+    monkeypatch, simulated_duration_seconds, should_timeout
+):
+    import numpy as np
+
+    assert ocr_schedule.TESSERACT_TIMEOUT_SECONDS == 80
+    observed_timeouts = []
+
+    def simulated_tesseract(_image, **kwargs):
+        timeout = kwargs["timeout"]
+        observed_timeouts.append(timeout)
+        if simulated_duration_seconds > timeout:
+            raise RuntimeError("Tesseract process timeout")
+        return ""
+
+    monkeypatch.setattr(ocr.pytesseract, "image_to_string", simulated_tesseract)
+
+    if should_timeout:
+        with pytest.raises(RuntimeError, match="Tesseract process timeout"):
+            ocr.ocr_tile(np.zeros((8, 8, 3), dtype=np.uint8))
+    else:
+        assert ocr.ocr_tile(np.zeros((8, 8, 3), dtype=np.uint8)) == ""
+
+    assert observed_timeouts == [80]

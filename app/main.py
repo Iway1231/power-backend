@@ -46,6 +46,7 @@ def create_app(settings: Settings = SETTINGS, start_background_refresh: bool = T
                 refresh_task.cancel()
                 await asyncio.gather(refresh_task, return_exceptions=True)
                 application.state.status_refresh_task = None
+            await api.drain_pending_ocr_tasks()
 
     application = FastAPI(
         title=settings.app_name,

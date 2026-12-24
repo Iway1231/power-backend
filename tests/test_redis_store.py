@@ -1,6 +1,5 @@
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from app.middleware import RateLimitMiddleware
 from app.redis_store import RedisStore
@@ -44,7 +43,8 @@ async def test_increment_with_window_returns_none_when_redis_unavailable(
     assert await store.increment_with_window("rate:test", 60) is None
 
 
-def test_rate_limit_falls_back_when_redis_unavailable(monkeypatch):
+@pytest.mark.asyncio
+async def test_rate_limit_falls_back_when_redis_unavailable(monkeypatch, asgi_client_factory):
     async def unavailable_increment(self, *args, **kwargs):
         return None
 
@@ -65,9 +65,9 @@ def test_rate_limit_falls_back_when_redis_unavailable(monkeypatch):
     def root():
         return {"status": "ok"}
 
-    with TestClient(application) as client:
-        response_one = client.get("/")
-        response_two = client.get("/")
+    async with asgi_client_factory(application) as client:
+        response_one = await client.get("/")
+        response_two = await client.get("/")
 
         assert response_one.status_code == 200
         assert response_two.status_code == 429

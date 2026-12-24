@@ -21,7 +21,7 @@ def test_my_naftogaz_status_for_group_schedule_outage():
         "date": "2026-06-07",
     }
 
-    result = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 7, 0))
+    result = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 10, 0))
 
     assert result == {
         "operator": "naftogaz",
@@ -42,19 +42,37 @@ def test_my_naftogaz_status_for_group_schedule_outage():
     }
 
 
-def test_my_naftogaz_status_for_group_schedule_without_outage():
+def test_my_naftogaz_status_reports_future_scheduled_outage_without_claiming_it_is_active():
+    status = {
+        "type": "GROUP_SCHEDULE",
+        "groups": build_group_state({"2.2": ["08:00-12:00"]}),
+        "date": "2026-06-07",
+    }
+
+    result = build_my_naftogaz_status(status, "2.2", now=datetime(2026, 6, 7, 7, 0))
+
+    assert result["has_outage"] is False
+    assert result["status"] == "ON"
+    assert result["outages"] == ["08:00-12:00"]
+    assert result["title"] == "Зараз світло є"
+    assert result["subtitle"] == "Заплановано відключення: 08:00-12:00"
+    assert result["message"] == "Заплановано відключення"
+
+
+def test_my_naftogaz_status_reports_no_scheduled_intervals():
     status = {
         "type": "GROUP_SCHEDULE",
         "groups": build_group_state({"2.1": ["08:00-12:00"]}),
         "date": "2026-06-07",
     }
 
-    result = build_my_naftogaz_status(status, "2.2")
+    result = build_my_naftogaz_status(status, "2.2", now=datetime(2026, 6, 7, 7, 0))
 
     assert result["has_outage"] is False
     assert result["status"] == "ON"
     assert result["outages"] == []
     assert result["title"] == "Світло має бути"
+    assert result["message"] == "Відключень не заплановано"
 
 
 def test_my_naftogaz_status_ignores_expired_group_schedule_interval():
@@ -69,7 +87,20 @@ def test_my_naftogaz_status_ignores_expired_group_schedule_interval():
     assert result["has_outage"] is False
     assert result["status"] == "ON"
     assert result["outages"] == []
-    assert result["title"] == "Світло має бути"
+    assert result["title"] == "За графіком відключення завершилися"
+
+
+def test_my_naftogaz_status_is_unknown_when_schedule_date_is_missing():
+    status = {
+        "type": "GROUP_SCHEDULE",
+        "groups": build_group_state({"2.1": ["08:00-12:00"]}),
+        "date": None,
+    }
+
+    result = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 7, 0))
+
+    assert result["status"] == "UNKNOWN"
+    assert result["has_outage"] is None
 
 
 def test_expired_group_schedule_is_inactive():

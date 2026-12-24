@@ -1,6 +1,13 @@
 import os
 
-from app.config import load_local_env
+from app.config import load_local_env, load_settings
+
+
+def test_status_refresh_timeout_defaults_to_100_seconds(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("STATUS_REFRESH_TIMEOUT_SECONDS", raising=False)
+
+    assert load_settings().status_refresh_timeout_seconds == 100
 
 
 def test_load_local_env_sets_missing_values(tmp_path, monkeypatch):

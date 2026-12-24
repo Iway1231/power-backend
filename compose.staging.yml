@@ -1,0 +1,62 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - staging_redis_data:/data
+    networks:
+      - staging_net
+
+  api:
+    build:
+      context: .
+      target: runtime
+    image: power-backend:staging-eae58f4
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      ENVIRONMENT: production
+      LOG_FORMAT: json
+      HOST: 0.0.0.0
+      PORT: "8000"
+      DATA_DIR: /app/data
+      REDIS_URL: redis://redis:6379/0
+      REDIS_KEY_PREFIX: power-backend-staging
+      API_KEY_REQUIRED: "false"
+    ports:
+      - "127.0.0.1:18000:8000"
+    volumes:
+      - staging_power_data:/app/data
+    depends_on:
+      - redis
+    networks:
+      - staging_net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+networks:
+  staging_net:
+    name: power-backend-staging
+
+volumes:
+  staging_power_data:
+    name: power-backend-staging-data
+  staging_redis_data:
+    name: power-backend-staging-redis-data

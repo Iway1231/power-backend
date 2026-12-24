@@ -1,10 +1,8 @@
-from fastapi.testclient import TestClient
+import pytest
 
 from app.api import get_app_bootstrap, get_app_config, get_cache_status, get_health
 from app.loe_api import clear_loe_cache, get_loe_cache_status, set_cached_loe_collection
 from app.main import app
-
-client = TestClient(app)
 
 
 def test_health_endpoint():
@@ -66,8 +64,10 @@ def test_app_config_endpoint():
     assert result["network"]["retryable_statuses"] == [429, 502, 503, 504]
 
 
-def test_api_v1_app_config_route():
-    response = client.get("/api/v1/app/config")
+@pytest.mark.asyncio
+async def test_api_v1_app_config_route(asgi_client_factory):
+    async with asgi_client_factory(app) as client:
+        response = await client.get("/api/v1/app/config")
 
     assert response.status_code == 200
     assert response.json()["endpoints"]["personal_status"] == "/api/v1/my-status"
@@ -82,8 +82,10 @@ def test_app_bootstrap_endpoint():
     assert result["naftogaz_groups"][0]["id"] == "1.1"
 
 
-def test_api_v1_app_bootstrap_route():
-    response = client.get("/api/v1/app/bootstrap")
+@pytest.mark.asyncio
+async def test_api_v1_app_bootstrap_route(asgi_client_factory):
+    async with asgi_client_factory(app) as client:
+        response = await client.get("/api/v1/app/bootstrap")
 
     assert response.status_code == 200
     assert response.json()["naftogaz_groups"][0]["id"] == "1.1"

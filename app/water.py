@@ -190,8 +190,8 @@ def extract_water_locations(text: str) -> list[str]:
             r"(?=також|орієнтовн|просимо|дякуємо|$)"
         ),
         (
-            r"водопостачання\s+(?:у|в)\s+(.+?)"
-            r"(?=через|у\s+зв'язку|орієнтовн|просимо|дякуємо|$)"
+            r"водопостачання\s+(?:у|в)\s+(?!зв[’'ʼ]язку\b)(.+?)"
+            r"(?=через|у\s+зв[’'ʼ]язку|споживачам|орієнтовн|просимо|дякуємо|$)"
         ),
         (
             r"води\s+не\s+буде\s+у:?\s*(.+?)"
@@ -213,6 +213,21 @@ def extract_water_locations(text: str) -> list[str]:
             blocks.append(match.group(1))
 
     locations = []
+
+    # Extract known residential quarters from water outage notices.
+    quarter_aliases = {
+        "К-4": "Житловий масив К-4",
+        "К1": "Житловий масив К1",
+    }
+    quarter_pattern = r"\b(?:кварталу|квартал)\s+(К\s*-\s*4|К\s*1)\b"
+
+    for match in re.finditer(quarter_pattern, text, re.IGNORECASE):
+        code = re.sub(r"\s+", "", match.group(1)).upper()
+        if code in quarter_aliases:
+            location = quarter_aliases[code]
+            if location not in locations:
+                locations.append(location)
+
     for block in blocks:
         cleaned = re.sub(r"[•▪●]", ",", block)
         cleaned = re.sub(r"\s+(?:та|і)\s+", ",", cleaned, flags=re.IGNORECASE)

@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 
 class GroupSchedule(BaseModel):
-    status: Literal["ON", "OFF"]
+    status: Literal["ON", "OFF", "UNKNOWN"]
     outages: List[str] = Field(default_factory=list)
 
 

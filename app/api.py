@@ -38,7 +38,7 @@ from app.loe_api import (
 )
 from app.loe_schedule import fetch_loe_schedule, is_loe_schedule_current
 from app.models import PowerStatus
-from app.ocr import extract_schedule_from_image
+from app.ocr import extract_schedule_from_image, is_valid_interval
 from app.parser import parse_power_text
 from app.redis_store import RedisStore, stable_key
 from app.telegram_html import fetch_latest_posts
@@ -58,10 +58,15 @@ API_V1_PREFIX = "/api/v1"
 
 _status_cache: Optional[dict] = None
 _status_cache_time: float = 0
+_partial_status_response: Optional[dict] = None
+_partial_status_response_time: float = 0
 _status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _status_locks_guard = threading.Lock()
+_dated_status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_dated_status_locks_guard = threading.Lock()
 _ocr_gate = threading.Lock()
 _ocr_memory_cache: dict[str, dict] = {}
+_pending_ocr_tasks: set[asyncio.Task] = set()
 STATUS_REFRESH_INTERVAL_SECONDS = 300
 STATUS_MAX_AGE_SECONDS = (
     STATUS_REFRESH_INTERVAL_SECONDS + config.SETTINGS.status_refresh_timeout_seconds
@@ -159,13 +164,32 @@ def get_status_refresh_lock() -> asyncio.Lock:
         return lock
 
 
+def get_dated_status_lock(status_date: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _dated_status_locks_guard:
+        locks = _dated_status_locks.get(loop)
+        if locks is None:
+            locks = {}
+            _dated_status_locks[loop] = locks
+        lock = locks.get(status_date)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[status_date] = lock
+        return lock
+
+
 def _remove_ocr_image(image_path: str) -> None:
-    try:
-        os.unlink(image_path)
-    except FileNotFoundError:
-        pass
-    except OSError:
-        logger.warning("Failed to remove OCR image after processing")
+    for attempt in range(3):
+        try:
+            os.unlink(image_path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 2:
+                logger.warning("Failed to remove OCR image after retries")
+                return
+            time.sleep(0.05 * (attempt + 1))
 
 
 def _run_ocr_job(image_path: str) -> Optional[dict]:
@@ -174,15 +198,101 @@ def _run_ocr_job(image_path: str) -> Optional[dict]:
     try:
         return extract_schedule_from_image(image_path)
     finally:
-        _ocr_gate.release()
-        _remove_ocr_image(image_path)
-        logger.info("OCR finished in %.3fs", time.perf_counter() - started)
+        try:
+            _remove_ocr_image(image_path)
+        finally:
+            _ocr_gate.release()
+            logger.info("OCR finished in %.3fs", time.perf_counter() - started)
 
 
 def _consume_ocr_worker_result(worker: asyncio.Task) -> None:
     if worker.cancelled():
         return
-    worker.exception()
+    error = worker.exception()
+    if error is not None:
+        logger.error(
+            "OCR worker failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+def _track_ocr_task(task: asyncio.Task) -> None:
+    """Keep a timed-out image processor alive until it caches and saves its result."""
+    _pending_ocr_tasks.add(task)
+
+    def finished(completed: asyncio.Task) -> None:
+        _pending_ocr_tasks.discard(completed)
+        if completed.cancelled():
+            return
+        error = completed.exception()
+        if error is not None:
+            logger.warning("Detached OCR processing failed: %r", error)
+
+    task.add_done_callback(finished)
+
+
+async def drain_pending_ocr_tasks() -> None:
+    """Wait for admitted OCR jobs to finish caching and cleanup before shutdown."""
+    while _pending_ocr_tasks:
+        await asyncio.gather(*tuple(_pending_ocr_tasks), return_exceptions=True)
+
+
+async def _process_image_post(post: dict, image_path: str) -> Optional[dict]:
+    """Finish one image post even if the refresh coroutine times out."""
+    ocr_owns_image = False
+    try:
+        try:
+            image_digest = _image_digest(image_path)
+        except OSError:
+            logger.warning("Could not hash OCR image", exc_info=True)
+            image_digest = None
+
+        cache_key = _ocr_cache_key(post, image_digest) if image_digest else None
+        ocr = _ocr_memory_cache.get(cache_key) if cache_key else None
+        if ocr is None and cache_key:
+            try:
+                cached_ocr = await _redis_store.get_json(cache_key)
+            except Exception:
+                logger.warning("OCR cache read failed", exc_info=True)
+                cached_ocr = None
+            if _is_cacheable_ocr_result(cached_ocr):
+                ocr = cached_ocr
+                _remember_ocr_result(cache_key, cached_ocr)
+                logger.debug("Using cached OCR for Telegram post %s", post.get("post_id"))
+
+        if ocr is None:
+            # extract_schedule_with_gate takes ownership and removes the file
+            # only after its worker has finished (or admission is rejected).
+            ocr_owns_image = True
+            ocr = await extract_schedule_with_gate(image_path)
+            if cache_key and _is_cacheable_ocr_result(ocr):
+                _remember_ocr_result(cache_key, ocr)
+                try:
+                    await _redis_store.set_json(cache_key, ocr, OCR_CACHE_TTL_SECONDS)
+                except Exception:
+                    logger.warning("OCR cache write failed", exc_info=True)
+
+        if not _is_returnable_ocr_result(ocr):
+            return None
+
+        parsed = build_status_from_ocr(ocr, post.get("published_at"))
+        if not parsed:
+            return None
+
+        if _is_complete_group_status(parsed):
+            # Only complete schedules can enter the dated status cache.
+            try:
+                await save_dated_status(parsed, post.get("published_at"))
+            except Exception:
+                logger.warning(
+                    "Could not persist dated power status for %s",
+                    parsed.get("date"),
+                    exc_info=True,
+                )
+        return parsed
+    finally:
+        if not ocr_owns_image:
+            _remove_ocr_image(image_path)
 
 
 async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
@@ -369,12 +479,18 @@ def get_app_bootstrap():
     }
 
 
-def build_group_state(groups: Dict[str, List[str]]) -> Dict[str, dict]:
+def build_group_state(
+    groups: Dict[str, List[str]], recognized_groups: Optional[List[str]] = None
+) -> Dict[str, dict]:
+    # Preserve the legacy helper contract for callers without OCR metadata.
+    # OCR results always pass recognized_groups explicitly, so unreadable
+    # tiles remain UNKNOWN instead of being inferred as outage-free.
+    recognized = set(GROUP_ORDER) if recognized_groups is None else set(recognized_groups)
     result = {}
     for g in GROUP_ORDER:
         outages = sorted(set(groups.get(g, [])))
         result[g] = {
-            "status": "OFF" if outages else "ON",
+            "status": "OFF" if outages else "ON" if g in recognized else "UNKNOWN",
             "outages": outages,
         }
     return result
@@ -440,6 +556,29 @@ def active_schedule_intervals(
     ]
 
 
+def currently_active_schedule_intervals(
+    date: Optional[str], intervals: List[str], now: Optional[datetime] = None
+) -> List[str]:
+    if _valid_status_date(date) is None:
+        return []
+    current = _current_local_datetime(now)
+    active = []
+    for interval in intervals:
+        try:
+            start_text, end_text = interval.split("-", 1)
+            start_at = datetime.fromisoformat(f"{date}T{start_text}:00").replace(
+                tzinfo=current.tzinfo
+            )
+            end_at = datetime.fromisoformat(f"{date}T{end_text}:00").replace(
+                tzinfo=current.tzinfo
+            )
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if start_at <= current < end_at:
+            active.append(interval)
+    return active
+
+
 def is_group_schedule_active(parsed: dict, now: Optional[datetime] = None) -> bool:
     if parsed.get("type") != "GROUP_SCHEDULE":
         return True
@@ -490,11 +629,73 @@ def _remember_ocr_result(cache_key: str, value: dict) -> None:
 
 def _is_cacheable_ocr_result(value: object) -> bool:
     """Cache only OCR results with a real date and structured data."""
-    if not isinstance(value, dict) or _valid_status_date(value.get("date")) is None:
+    if not _is_returnable_ocr_result(value):
         return False
     if value.get("type") == "NO_OUTAGES":
-        return isinstance(value.get("groups"), dict) and not value["groups"]
-    return isinstance(value.get("groups"), dict) and bool(value["groups"])
+        return True
+    groups = value.get("groups")
+    return isinstance(groups, dict) and set(groups) == set(GROUP_ORDER)
+
+
+def _is_returnable_ocr_result(value: object) -> bool:
+    """Accept a dated complete or partial OCR schedule for an API response."""
+    if not isinstance(value, dict) or _valid_status_date(value.get("date")) is None:
+        return False
+    groups = value.get("groups")
+    if not isinstance(groups, dict):
+        return False
+    if value.get("type") == "NO_OUTAGES":
+        return not groups
+
+    recognized_groups = value.get("recognized_groups")
+    if (
+        not isinstance(recognized_groups, list)
+        or not recognized_groups
+        or any(not isinstance(group, str) or group not in GROUP_ORDER for group in recognized_groups)
+        or len(set(recognized_groups)) != len(recognized_groups)
+        or set(groups) != set(recognized_groups)
+    ):
+        return False
+    for intervals in groups.values():
+        if not isinstance(intervals, list) or any(
+            not isinstance(interval, str) or not is_valid_interval(interval)
+            for interval in intervals
+        ):
+            return False
+    return True
+
+
+def _is_complete_group_status(status: dict) -> bool:
+    if status.get("type") != "GROUP_SCHEDULE":
+        return True
+    groups = status.get("groups")
+    return (
+        isinstance(groups, dict)
+        and set(groups) == set(GROUP_ORDER)
+        and all(
+            isinstance(group, dict) and group.get("status") in {"ON", "OFF"}
+            for group in groups.values()
+        )
+    )
+
+
+def _remember_partial_status_response(status: dict) -> None:
+    global _partial_status_response, _partial_status_response_time
+    _partial_status_response = None
+    _partial_status_response_time = 0
+    if (
+        status.get("type") == "GROUP_SCHEDULE"
+        and not _is_complete_group_status(status)
+        and _valid_status_date(status.get("date")) == current_status_date()
+    ):
+        _partial_status_response = status
+        _partial_status_response_time = time.monotonic()
+
+
+def _clear_partial_status_response() -> None:
+    global _partial_status_response, _partial_status_response_time
+    _partial_status_response = None
+    _partial_status_response_time = 0
 
 
 def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]:
@@ -508,12 +709,12 @@ def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]
         }
 
     raw_groups = ocr.get("groups", {})
-    if not raw_groups:
+    if not raw_groups and not ocr.get("recognized_groups"):
         return None
 
     return {
         "type": "GROUP_SCHEDULE",
-        "groups": build_group_state(raw_groups),
+        "groups": build_group_state(raw_groups, ocr.get("recognized_groups")),
         "date": merge_date(ocr.get("date"), post_date),
         "confidence": _overall_confidence(ocr.get("confidence", 0.8)),
     }
@@ -689,27 +890,76 @@ def build_my_naftogaz_status(
         }
 
     if status.get("type") == "GROUP_SCHEDULE":
-        group_status = (status.get("groups") or {}).get(group, {})
-        outages = active_schedule_intervals(
+        group_status = (status.get("groups") or {}).get(group)
+        if not group_status or group_status.get("status") == "UNKNOWN":
+            return {
+                "operator": "naftogaz",
+                "group": group,
+                "has_outage": None,
+                "status": "UNKNOWN",
+                "outages": [],
+                "title": "Стан графіка уточнюється",
+                "subtitle": f"Чергу {group} не вдалося розпізнати",
+                "details": [
+                    build_detail("Група", group),
+                    build_detail("Дата", status.get("date")),
+                ],
+                "message": "Стан графіка уточнюється",
+                "date": status.get("date"),
+                "source_type": status.get("type"),
+            }
+        if _valid_status_date(status.get("date")) is None:
+            return {
+                "operator": "naftogaz",
+                "group": group,
+                "has_outage": None,
+                "status": "UNKNOWN",
+                "outages": [],
+                "title": "Стан графіка уточнюється",
+                "subtitle": "Не вдалося підтвердити дату графіка",
+                "details": [build_detail("Група", group)],
+                "message": "Стан графіка уточнюється",
+                "date": None,
+                "source_type": status.get("type"),
+            }
+        scheduled_outages = active_schedule_intervals(
             status.get("date"), group_status.get("outages") or [], now=now
         )
-        has_outage = bool(outages)
+        active_outages = currently_active_schedule_intervals(
+            status.get("date"), group_status.get("outages") or [], now=now
+        )
+        has_outage = bool(active_outages)
+        future_outages = [outage for outage in scheduled_outages if outage not in active_outages]
+        if has_outage:
+            title = "Зараз є відключення"
+            subtitle = f"Група {group}: {', '.join(active_outages)}"
+            message = "Є відключення зараз"
+        elif future_outages:
+            title = "Зараз світло є"
+            subtitle = f"Заплановано відключення: {', '.join(future_outages)}"
+            message = "Заплановано відключення"
+        elif group_status.get("outages"):
+            title = "За графіком відключення завершилися"
+            subtitle = "Заплановані на сьогодні інтервали вже завершилися"
+            message = "Заплановані відключення завершилися"
+        else:
+            title = "Світло має бути"
+            subtitle = f"Для групи {group} відключень не заплановано"
+            message = "Відключень не заплановано"
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
-            "outages": outages,
-            "title": "Зараз є відключення" if has_outage else "Світло має бути",
-            "subtitle": f"Група {group}: {', '.join(outages)}"
-            if has_outage
-            else f"Для групи {group} відключень не заплановано",
+            "outages": scheduled_outages,
+            "title": title,
+            "subtitle": subtitle,
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
-                build_detail("Інтервали", outages),
+                build_detail("Інтервали", scheduled_outages),
             ],
-            "message": "Є відключення" if has_outage else "Відключень не заплановано",
+            "message": message,
             "date": status.get("date"),
             "source_type": status.get("type"),
         }
@@ -926,6 +1176,12 @@ async def get_cached_power_status() -> Optional[PowerStatus]:
     fallback = load_fallback_status()
     if fallback is not None and _is_current_legacy_status(fallback):
         return fallback
+    if (
+        _partial_status_response is not None
+        and time.monotonic() - _partial_status_response_time <= config.STATUS_CACHE_TTL_SECONDS
+        and _is_current_dated_status(_partial_status_response)
+    ):
+        return PowerStatus(**_partial_status_response)
     return None
 
 
@@ -945,16 +1201,20 @@ async def refresh_power_status_once() -> bool:
         )
         result_payload = result.model_dump() if isinstance(result, PowerStatus) else result
         if isinstance(result_payload, dict) and result_payload.get("date") == current_status_date():
-            _save_legacy_status(result_payload)
-            try:
-                await _redis_store.set_json(
-                    "status:power", result_payload, config.STATUS_CACHE_TTL_SECONDS
-                )
-            except Exception:
-                logger.warning(
-                    "Power status saved locally but Redis persistence failed",
-                    exc_info=True,
-                )
+            if _is_complete_group_status(result_payload):
+                _clear_partial_status_response()
+                _save_legacy_status(result_payload)
+                try:
+                    await _redis_store.set_json(
+                        "status:power", result_payload, config.STATUS_CACHE_TTL_SECONDS
+                    )
+                except Exception:
+                    logger.warning(
+                        "Power status saved locally but Redis persistence failed",
+                        exc_info=True,
+                    )
+            else:
+                _remember_partial_status_response(result_payload)
         logger.info("Power status refresh finished in %.3fs", time.perf_counter() - started)
         return True
     except (httpx.HTTPError, asyncio.TimeoutError, StatusRefreshUnavailable) as exc:
@@ -1094,7 +1354,11 @@ async def load_dated_record(status_date: str) -> Optional[dict]:
     if _record_status(record, status_date) is not None:
         return record
 
-    record = await _redis_store.get_json(f"status:power:{status_date}")
+    try:
+        record = await _redis_store.get_json(f"status:power:{status_date}")
+    except Exception:
+        logger.warning("Dated status Redis read failed for %s", status_date, exc_info=True)
+        record = None
     return record if _record_status(record, status_date) is not None else None
 
 
@@ -1143,28 +1407,29 @@ async def save_dated_status(parsed: dict, published_at: Optional[str]) -> bool:
     if status_date is None:
         return False
 
-    candidate = _status_record_payload(parsed, published_at)
-    existing = await load_dated_record(status_date)
-    if existing is not None and not _should_replace_publication(
-        existing.get("published_at"), published_at
-    ):
-        return False
+    async with get_dated_status_lock(status_date):
+        candidate = _status_record_payload(parsed, published_at)
+        existing = await load_dated_record(status_date)
+        if existing is not None and not _should_replace_publication(
+            existing.get("published_at"), published_at
+        ):
+            return False
 
-    if not _write_dated_record(status_date, candidate):
-        return False
-    try:
-        await _redis_store.set_json(
-            f"status:power:{status_date}",
-            candidate,
-            POWER_SCHEDULE_CACHE_TTL_SECONDS,
-        )
-    except Exception:
-        logger.warning(
-            "Dated status saved to file but Redis persistence failed for %s",
-            status_date,
-            exc_info=True,
-        )
-    return True
+        if not _write_dated_record(status_date, candidate):
+            return False
+        try:
+            await _redis_store.set_json(
+                f"status:power:{status_date}",
+                candidate,
+                POWER_SCHEDULE_CACHE_TTL_SECONDS,
+            )
+        except Exception:
+            logger.warning(
+                "Dated status saved to file but Redis persistence failed for %s",
+                status_date,
+                exc_info=True,
+            )
+        return True
 
 
 async def _fetch_power_status():
@@ -1175,17 +1440,25 @@ async def _fetch_power_status():
         len(posts),
         time.perf_counter() - started,
     )
-    candidates: dict[str, tuple[dict, Optional[str]]] = {}
+    candidates: dict[str, tuple[dict, Optional[str], bool]] = {}
     seen_images: set[str] = set()
 
     async def record_candidate(parsed: dict, published_at: Optional[str]) -> None:
         status_date = _valid_status_date(parsed.get("date"))
         if status_date is None:
             return
+        is_complete = _is_complete_group_status(parsed)
         previous = candidates.get(status_date)
-        if previous is not None and not _should_replace_publication(previous[1], published_at):
+        if previous is not None:
+            if previous[2] and not is_complete:
+                return
+            if previous[2] == is_complete and not _should_replace_publication(
+                previous[1], published_at
+            ):
+                return
+        candidates[status_date] = (parsed, published_at, is_complete)
+        if not is_complete:
             return
-        candidates[status_date] = (parsed, published_at)
         # Persist validated dates immediately so a later OCR timeout cannot
         # discard a status already found in this refresh.
         try:
@@ -1228,42 +1501,11 @@ async def _fetch_power_status():
                 "Downloaded Telegram image in %.3fs",
                 time.perf_counter() - download_started,
             )
-            try:
-                try:
-                    image_digest = _image_digest(image_path)
-                except OSError:
-                    logger.warning("Could not hash OCR image %s", image_path, exc_info=True)
-                    image_digest = None
-                cache_key = _ocr_cache_key(post, image_digest) if image_digest else None
-                ocr = _ocr_memory_cache.get(cache_key) if cache_key else None
-                if ocr is None and cache_key:
-                    cached_ocr = await _redis_store.get_json(cache_key)
-                    if _is_cacheable_ocr_result(cached_ocr):
-                        ocr = cached_ocr
-                        _remember_ocr_result(cache_key, cached_ocr)
-                        logger.debug(
-                            "Using cached OCR for Telegram post %s",
-                            post.get("post_id"),
-                        )
-
-                if ocr is None:
-                    ocr = await extract_schedule_with_gate(image_path)
-                    if cache_key and _is_cacheable_ocr_result(ocr):
-                        _remember_ocr_result(cache_key, ocr)
-                        await _redis_store.set_json(cache_key, ocr, OCR_CACHE_TTL_SECONDS)
-            finally:
-                _remove_ocr_image(image_path)
-
-            if not ocr:
-                continue
-
-            parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
-            if not parsed_image:
-                continue
-            if not is_group_schedule_active(parsed_image):
-                continue
-
-            await record_candidate(parsed_image, post.get("published_at"))
+            image_task = asyncio.create_task(_process_image_post(post, image_path))
+            _track_ocr_task(image_task)
+            parsed_image = await asyncio.shield(image_task)
+            if parsed_image:
+                await record_candidate(parsed_image, post.get("published_at"))
 
         except Exception as e:
             logger.error("OCR error: %s", e, exc_info=True)
@@ -1276,9 +1518,11 @@ async def _fetch_power_status():
         return current
     newest = next(iter(candidates.values()))
     for candidate in candidates.values():
-        if _should_replace_publication(newest[1], candidate[1]):
+        if candidate[2] and not newest[2]:
             newest = candidate
-    newest_parsed, newest_published_at = newest
+        elif candidate[2] == newest[2] and _should_replace_publication(newest[1], candidate[1]):
+            newest = candidate
+    newest_parsed, newest_published_at, _is_complete = newest
     return _status_record_payload(newest_parsed, newest_published_at)["status"]
 
 
