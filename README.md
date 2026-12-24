@@ -188,6 +188,7 @@ http://127.0.0.1:8000/openapi.json
 | `STATUS_CACHE_TTL_SECONDS` | `90` | Parsed status cache lifetime. |
 | `LOE_CACHE_TTL_SECONDS` | `300` | Lvivoblenergo lookup cache lifetime. |
 | `LOE_OTG_ID` | `73` | Lvivoblenergo community filter for Novoyavorivsk OTG. |
+| `LOE_MAX_CONCURRENT_REQUESTS` | `4` | Most requests sent to Lvivoblenergo at the same time. |
 | `REQUEST_TIMEOUT_SECONDS` | `30` | Upstream HTTP timeout. |
 | `UPSTREAM_RETRY_ATTEMPTS` | `2` | Retries for transient upstream failures. |
 | `UPSTREAM_RETRY_BACKOFF_SECONDS` | `0.5` | Initial exponential backoff delay in seconds. |
