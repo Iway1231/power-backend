@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Runtime data is written under a configurable data directory.
 - API routes now include request validation metadata and OpenAPI tags.
+- A group is reported as switched off only while its outage lasts, not for the whole day before it.
+- The home screen still shows water when there is no electricity data, instead of failing with `503`.
 - Schedule images are recognized once and in a single Tesseract process per tile set, which greatly reduces CPU load.
 - Schedule times are read more accurately, and unclear groups are read again at a larger scale.
 - Telegram text posts now change the day's schedule (cancellations, restarts, partial limits, extensions), and emergency outages are shown next to it instead of replacing it.

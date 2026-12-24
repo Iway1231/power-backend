@@ -610,6 +610,21 @@ def build_personal_status_error(
     }
 
 
+def build_electricity_unavailable(operator: str, group: Optional[str]) -> dict:
+    """Electricity section for the home screen when its source has no data."""
+    return {
+        **build_personal_status_error(
+            operator,
+            "Дані про електропостачання тимчасово недоступні",
+            "Немає даних про світло",
+            "Поточний стан тимчасово не підтверджено",
+            [build_detail("Група", group)] if group else None,
+        ),
+        "group": group,
+        "source_available": False,
+    }
+
+
 def infer_status(has_outage) -> str:
     if has_outage is True:
         return "OFF"
@@ -774,49 +789,77 @@ def build_my_naftogaz_status(
         outages = sorted(
             {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
         )
-        has_outage = bool(outages)
+        active_intervals = [
+            interval
+            for interval in outages
+            if is_loe_interval_active(status.get("date"), interval, now=now)
+        ]
+        has_outage = bool(active_intervals)
+        if has_outage:
+            message = "Є відключення"
+        elif outages:
+            message = "Зараз відключення немає, але воно заплановане"
+        else:
+            message = "Відключень не заплановано"
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "outages": outages,
+            "active_intervals": active_intervals,
             **({"intervals": extra_intervals} if extra_intervals else {}),
             "title": "Зараз є відключення" if has_outage else "Світло має бути",
             "subtitle": f"Група {group}: {', '.join(outages)}"
-            if has_outage
+            if outages
             else f"Для групи {group} відключень не заплановано",
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
                 build_detail("Інтервали", outages),
             ],
-            "message": "Є відключення" if has_outage else "Відключень не заплановано",
+            "message": message,
             "date": status.get("date"),
             "source_type": status.get("type"),
         }
 
     if status.get("type") == "PLANNED_OUTAGE":
         matching_intervals = match_planned_intervals(status, group, city, street, building)
-        has_outage = bool(matching_intervals)
+        active_intervals = [
+            interval
+            for interval in matching_intervals
+            if is_loe_interval_active(
+                status.get("date"),
+                f"{interval.get('from_time')}-{interval.get('to_time')}",
+                now=now,
+            )
+        ]
+        has_outage = bool(active_intervals)
+        if has_outage:
+            title = message = "Є планове відключення"
+        elif matching_intervals:
+            title = "Світло має бути"
+            message = "Планове відключення зараз не триває"
+        else:
+            title = "Світло має бути"
+            message = "Для цієї групи планового відключення не знайдено"
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "intervals": matching_intervals,
-            "title": "Є планове відключення" if has_outage else "Світло має бути",
+            "active_intervals": active_intervals,
+            "title": title,
             "subtitle": f"Для групи {group} знайдено планове відключення"
-            if has_outage
+            if matching_intervals
             else f"Для групи {group} планового відключення не знайдено",
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
                 build_detail("Інтервали", matching_intervals),
             ],
-            "message": "Є планове відключення"
-            if has_outage
-            else "Для цієї групи планового відключення не знайдено",
+            "message": message,
             "date": status.get("date"),
             "source_type": status.get("type"),
         }
@@ -1591,13 +1634,20 @@ async def get_mobile_home(
     building: Annotated[Optional[str], Query(max_length=40)] = None,
     include_water: bool = True,
 ):
-    electricity = await get_my_status(
-        operator=operator,
-        group=group,
-        city=city,
-        street=street,
-        building=building,
-    )
+    try:
+        electricity = await get_my_status(
+            operator=operator,
+            group=group,
+            city=city,
+            street=street,
+            building=building,
+        )
+    except (HTTPException, httpx.HTTPError) as exc:
+        if isinstance(exc, HTTPException) and exc.status_code != 503:
+            raise
+        # Missing electricity data must not hide the rest of the screen.
+        logger.warning("Electricity status unavailable for the home screen: %s", exc)
+        electricity = build_electricity_unavailable(operator, group)
     water = await get_water_status() if include_water else None
     return build_mobile_home_response(electricity, water)
 
