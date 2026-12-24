@@ -479,7 +479,7 @@ def _overall_confidence(conf) -> float:
 def _ocr_cache_key(image_digest: str) -> str:
     # The result depends only on the image bytes. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v3:{image_digest}"
+    return f"ocr:v4:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
