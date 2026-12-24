@@ -22,3 +22,13 @@ def test_app():
         update={"environment": "test", "allowed_hosts": ["testserver", "localhost", "127.0.0.1"]}
     )
     return create_app(settings, start_background_refresh=False)
+
+
+@pytest.fixture(autouse=True)
+def clean_ocr_cache():
+    """Tests reuse the same image bytes, so cached OCR must not leak between them."""
+    from app import api
+
+    api._ocr_memory_cache.clear()
+    api._ocr_retry_at.clear()
+    yield

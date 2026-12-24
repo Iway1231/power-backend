@@ -83,18 +83,18 @@ def test_ocr_passes_timeout_to_tesseract(monkeypatch):
 
     def fake_image_to_string(*args, **kwargs):
         calls.append(kwargs)
-        return "08:00 по 12:00"
+        return "08:00 по 12:00\f"
 
     monkeypatch.setattr(ocr.pytesseract, "image_to_string", fake_image_to_string)
 
-    result = ocr.ocr_tile(np.zeros((20, 20, 3), dtype=np.uint8))
+    result = ocr.ocr_tiles([np.zeros((20, 20, 3), dtype=np.uint8)])
 
-    assert result == "08:00 по 12:00"
+    assert result == ["08:00 по 12:00"]
     assert calls == [
         {
             "lang": "ukr+eng",
             "config": "--psm 6",
-            "timeout": ocr.TESSERACT_TIMEOUT_SECONDS,
+            "timeout": ocr.TESSERACT_BATCH_TIMEOUT_SECONDS,
         }
     ]
 

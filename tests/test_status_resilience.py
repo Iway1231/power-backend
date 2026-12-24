@@ -364,9 +364,9 @@ def test_tesseract_calls_have_process_timeout(monkeypatch):
 
     def fake_image_to_string(_image, **kwargs):
         passed.update(kwargs)
-        return ""
+        return "\f"
 
     monkeypatch.setattr(ocr.pytesseract, "image_to_string", fake_image_to_string)
-    ocr.ocr_tile(np.zeros((8, 8, 3), dtype=np.uint8))
+    ocr.ocr_tiles([np.zeros((8, 8, 3), dtype=np.uint8)])
 
-    assert passed["timeout"] == ocr.TESSERACT_TIMEOUT_SECONDS
+    assert passed["timeout"] == ocr.TESSERACT_BATCH_TIMEOUT_SECONDS
