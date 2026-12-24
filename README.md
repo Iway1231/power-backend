@@ -152,12 +152,15 @@ Example response:
   "date": "2026-06-09",
   "from_time": "10:00",
   "to_time": "17:00",
-  "locations": ["вул. Зелена", "с. Когути", "с. Стені"],
+  "locations": ["Зелена", "Львівська, буд. 3", "Когути"],
   "source": "telegram",
   "channel": "vodocanal_nya",
-  "confidence": 1.0
+  "confidence": 1.0,
+  "has_outage": true
 }
 ```
+
+Notices published as pictures are recognized with Tesseract, once per picture. `locations` uses the address names of the Android app (`<street>, буд. <number>`, settlements without `с.`). An empty list means the whole community. `to_time` is `null` when the utility has not said when supply returns.
 
 Swagger UI and OpenAPI JSON:
 
@@ -222,6 +225,8 @@ app/
   schedule_updates.py # schedule changes announced in text posts
   telegram_html.py    # Telegram public HTML reader
   water.py            # water outage parser and endpoint
+  water_ocr.py        # reads water notices published as pictures
+  water_locations.py  # matches notice addresses to the app's address names
 tests/                # regression and route tests
 .github/              # CI, issue templates, PR template
 Dockerfile            # production container image

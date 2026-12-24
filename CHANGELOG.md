@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security headers, request IDs, rate limiting, and structured logging.
 - Docker, Docker Compose, CI, and release workflow scaffolding.
 - Water outage parser and endpoint for Novoyavorivskvodokanal Telegram posts.
+- Water notices published as pictures are recognized, including their address plates.
+
+### Fixed
+
+- The water status no longer becomes unknown between refreshes or without Redis, and follows Kyiv time in a UTC container.
+- Water notices use the address names of the Android app, so the app can match them to a saved address.
 
 ### Changed
 
