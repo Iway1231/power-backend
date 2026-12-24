@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -15,6 +16,15 @@ from app.config import GROUP_ORDER
 logger = logging.getLogger(__name__)
 
 TESSERACT_TIMEOUT_SECONDS = 20
+# All tiles share one Tesseract process, so its limit covers the whole batch.
+TESSERACT_BATCH_TIMEOUT_SECONDS = 120
+
+# A real schedule fills most tiles. With fewer, the image may be a "no outages"
+# notice, which has to be ruled out before the intervals can be trusted.
+MIN_GROUPS_FOR_SCHEDULE = 6
+
+# Extra OpenMP threads cost much more CPU time than they save on small images.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 _LOCAL_TESSERACT = Path(__file__).resolve().parent.parent / "tesseract.exe"
 if _LOCAL_TESSERACT.exists():
@@ -63,22 +73,8 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     if img is None:
         return None
 
-    if detect_no_outages(img):
-        return {
-            "groups": {},
-            "date": None,
-            "confidence": {"date": 0.0, "groups": 0.9},
-            "type": "NO_OUTAGES",
-        }
-
-    date = extract_date_strict(img)
-
-    tiles = split_tiles(img)
     groups: Dict[str, List[str]] = {}
-
-    for idx, tile in enumerate(tiles):
-        group = GROUP_ORDER[idx]
-        text = ocr_tile(tile)
+    for group, text in zip(GROUP_ORDER, ocr_tiles(split_tiles(img)), strict=True):
         intervals = extract_intervals(text)
 
         if intervals:
@@ -87,6 +83,17 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
         logger.debug("[OCR] %s: %s", group, intervals)
         logger.debug("[TXT] %s", text)
 
+    # Reading the full page is the most expensive single step, so skip it when
+    # the tiles already show a schedule.
+    if len(groups) < MIN_GROUPS_FOR_SCHEDULE and detect_no_outages(img):
+        return {
+            "groups": {},
+            "date": None,
+            "confidence": {"date": 0.0, "groups": 0.9},
+            "type": "NO_OUTAGES",
+        }
+
+    date = extract_date_strict(img)
     groups = restore_rows(groups)
 
     date_confidence = 1.0 if date else 0.0
@@ -163,13 +170,41 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
 # ======================================================
 
 
-def ocr_tile(tile: np.ndarray) -> str:
+def prepare_tile(tile: np.ndarray) -> np.ndarray:
     tile = cv2.resize(tile, None, fx=2, fy=2)
-    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
-    raw = pytesseract.image_to_string(
-        gray, lang="ukr+eng", config="--psm 6", timeout=TESSERACT_TIMEOUT_SECONDS
-    )
-    return raw.lower()
+    return cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+
+
+def ocr_tiles(tiles: List[np.ndarray]) -> List[str]:
+    """Read all tiles in one Tesseract process so the models load only once."""
+    with tempfile.TemporaryDirectory(prefix="power-ocr-") as directory:
+        paths = []
+        for index, tile in enumerate(tiles):
+            path = os.path.join(directory, f"{index}.png")
+            if not cv2.imwrite(path, prepare_tile(tile)):
+                raise RuntimeError("Could not write an OCR tile")
+            paths.append(path)
+
+        batch_path = os.path.join(directory, "tiles.txt")
+        with open(batch_path, "w", encoding="utf-8") as batch_file:
+            batch_file.write("\n".join(paths) + "\n")
+
+        raw = pytesseract.image_to_string(
+            batch_path,
+            lang="ukr+eng",
+            config="--psm 6",
+            timeout=TESSERACT_BATCH_TIMEOUT_SECONDS,
+        )
+
+    # Depending on its version, Tesseract puts a form feed after every page or
+    # only between pages.
+    pages = raw.lower().split("\f")
+    if len(pages) == len(tiles) + 1 and not pages[-1].strip():
+        pages.pop()
+    if len(pages) != len(tiles):
+        # A shifted page would assign outages to the wrong group.
+        raise RuntimeError(f"Expected {len(tiles)} OCR pages, got {len(pages)}")
+    return pages
 
 
 def extract_intervals(text: str) -> List[str]:

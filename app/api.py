@@ -40,7 +40,7 @@ from app.loe_schedule import fetch_loe_schedule, is_loe_schedule_current
 from app.models import PowerStatus
 from app.ocr import extract_schedule_from_image
 from app.parser import parse_power_text
-from app.redis_store import RedisStore, stable_key
+from app.redis_store import RedisStore
 from app.telegram_html import fetch_latest_posts
 from app.water import get_water_status
 
@@ -62,12 +62,15 @@ _status_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _status_locks_guard = threading.Lock()
 _ocr_gate = threading.Lock()
 _ocr_memory_cache: dict[str, dict] = {}
+_ocr_retry_at: dict[str, float] = {}
+_ocr_tasks: set[asyncio.Task] = set()
 STATUS_REFRESH_INTERVAL_SECONDS = 300
 STATUS_MAX_AGE_SECONDS = (
     STATUS_REFRESH_INTERVAL_SECONDS + config.SETTINGS.status_refresh_timeout_seconds
 )
 POWER_SCHEDULE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+OCR_FAILURE_RETRY_SECONDS = 60 * 60
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -464,14 +467,10 @@ def _overall_confidence(conf) -> float:
     return 0.8
 
 
-def _ocr_cache_key(post: dict, image_digest: str) -> Optional[str]:
-    post_id = post.get("post_id")
-    image_url = post.get("image")
-    if not isinstance(post_id, str) or not post_id:
-        return None
-    if not isinstance(image_url, str) or not image_url:
-        return None
-    return stable_key("ocr:v1", f"{post_id}\n{image_url}\n{image_digest}")
+def _ocr_cache_key(image_digest: str) -> str:
+    # The result depends only on the image bytes. Bump the version whenever
+    # recognition changes, otherwise old results stay in use.
+    return f"ocr:v2:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -489,12 +488,36 @@ def _remember_ocr_result(cache_key: str, value: dict) -> None:
 
 
 def _is_cacheable_ocr_result(value: object) -> bool:
-    """Cache only OCR results with a real date and structured data."""
-    if not isinstance(value, dict) or _valid_status_date(value.get("date")) is None:
-        return False
-    if value.get("type") == "NO_OUTAGES":
-        return isinstance(value.get("groups"), dict) and not value["groups"]
-    return isinstance(value.get("groups"), dict) and bool(value["groups"])
+    """Accept any completed OCR result, including one without a usable schedule.
+
+    The same image always gives the same result, so repeating OCR on an undated
+    or unrelated image only wastes CPU. Callers still validate the date.
+    """
+    return isinstance(value, dict) and isinstance(value.get("groups"), dict)
+
+
+async def _recognize_and_cache(image_path: str, cache_key: Optional[str]) -> Optional[dict]:
+    try:
+        ocr = await extract_schedule_with_gate(image_path)
+    except Exception:
+        if cache_key:
+            _ocr_retry_at[cache_key] = time.monotonic() + OCR_FAILURE_RETRY_SECONDS
+            while len(_ocr_retry_at) > 64:
+                _ocr_retry_at.pop(next(iter(_ocr_retry_at)))
+        raise
+    if cache_key and _is_cacheable_ocr_result(ocr):
+        _remember_ocr_result(cache_key, ocr)
+        await _redis_store.set_json(cache_key, ocr, OCR_CACHE_TTL_SECONDS)
+    return ocr
+
+
+async def recognize_image(image_path: str, cache_key: Optional[str]) -> Optional[dict]:
+    """Run OCR and keep its result even if the refresh times out meanwhile."""
+    task = asyncio.create_task(_recognize_and_cache(image_path, cache_key))
+    _ocr_tasks.add(task)
+    task.add_done_callback(_ocr_tasks.discard)
+    task.add_done_callback(_consume_ocr_worker_result)
+    return await asyncio.shield(task)
 
 
 def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]:
@@ -1234,7 +1257,7 @@ async def _fetch_power_status():
                 except OSError:
                     logger.warning("Could not hash OCR image %s", image_path, exc_info=True)
                     image_digest = None
-                cache_key = _ocr_cache_key(post, image_digest) if image_digest else None
+                cache_key = _ocr_cache_key(image_digest) if image_digest else None
                 ocr = _ocr_memory_cache.get(cache_key) if cache_key else None
                 if ocr is None and cache_key:
                     cached_ocr = await _redis_store.get_json(cache_key)
@@ -1247,10 +1270,10 @@ async def _fetch_power_status():
                         )
 
                 if ocr is None:
-                    ocr = await extract_schedule_with_gate(image_path)
-                    if cache_key and _is_cacheable_ocr_result(ocr):
-                        _remember_ocr_result(cache_key, ocr)
-                        await _redis_store.set_json(cache_key, ocr, OCR_CACHE_TTL_SECONDS)
+                    if cache_key and time.monotonic() < _ocr_retry_at.get(cache_key, 0):
+                        logger.debug("Skipping an image that recently failed OCR")
+                        continue
+                    ocr = await recognize_image(image_path, cache_key)
             finally:
                 _remove_ocr_image(image_path)
 
