@@ -789,77 +789,49 @@ def build_my_naftogaz_status(
         outages = sorted(
             {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
         )
-        active_intervals = [
-            interval
-            for interval in outages
-            if is_loe_interval_active(status.get("date"), interval, now=now)
-        ]
-        has_outage = bool(active_intervals)
-        if has_outage:
-            message = "Є відключення"
-        elif outages:
-            message = "Зараз відключення немає, але воно заплановане"
-        else:
-            message = "Відключень не заплановано"
+        has_outage = bool(outages)
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "outages": outages,
-            "active_intervals": active_intervals,
             **({"intervals": extra_intervals} if extra_intervals else {}),
             "title": "Зараз є відключення" if has_outage else "Світло має бути",
             "subtitle": f"Група {group}: {', '.join(outages)}"
-            if outages
+            if has_outage
             else f"Для групи {group} відключень не заплановано",
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
                 build_detail("Інтервали", outages),
             ],
-            "message": message,
+            "message": "Є відключення" if has_outage else "Відключень не заплановано",
             "date": status.get("date"),
             "source_type": status.get("type"),
         }
 
     if status.get("type") == "PLANNED_OUTAGE":
         matching_intervals = match_planned_intervals(status, group, city, street, building)
-        active_intervals = [
-            interval
-            for interval in matching_intervals
-            if is_loe_interval_active(
-                status.get("date"),
-                f"{interval.get('from_time')}-{interval.get('to_time')}",
-                now=now,
-            )
-        ]
-        has_outage = bool(active_intervals)
-        if has_outage:
-            title = message = "Є планове відключення"
-        elif matching_intervals:
-            title = "Світло має бути"
-            message = "Планове відключення зараз не триває"
-        else:
-            title = "Світло має бути"
-            message = "Для цієї групи планового відключення не знайдено"
+        has_outage = bool(matching_intervals)
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "intervals": matching_intervals,
-            "active_intervals": active_intervals,
-            "title": title,
+            "title": "Є планове відключення" if has_outage else "Світло має бути",
             "subtitle": f"Для групи {group} знайдено планове відключення"
-            if matching_intervals
+            if has_outage
             else f"Для групи {group} планового відключення не знайдено",
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
                 build_detail("Інтервали", matching_intervals),
             ],
-            "message": message,
+            "message": "Є планове відключення"
+            if has_outage
+            else "Для цієї групи планового відключення не знайдено",
             "date": status.get("date"),
             "source_type": status.get("type"),
         }
