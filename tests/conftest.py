@@ -19,7 +19,10 @@ def test_app():
     from app.main import create_app
 
     settings = SETTINGS.model_copy(
-        update={"environment": "test", "allowed_hosts": ["testserver", "localhost", "127.0.0.1"]}
+        update={
+            "environment": "test",
+            "allowed_hosts": ["testserver", "localhost", "127.0.0.1"],
+        }
     )
     return create_app(settings, start_background_refresh=False)
 
@@ -32,3 +35,13 @@ def clean_ocr_cache():
     api._ocr_memory_cache.clear()
     api._ocr_retry_at.clear()
     yield
+
+
+@pytest.fixture(autouse=True)
+def clean_water_notices(monkeypatch):
+    from app import water
+
+    monkeypatch.setattr(water, "_memory_notices", None)
+    monkeypatch.setattr(water, "_recognized", {})
+    monkeypatch.setattr(water, "_recognition_tasks", {})
+    monkeypatch.setattr(water, "_recognition_retry_at", {})

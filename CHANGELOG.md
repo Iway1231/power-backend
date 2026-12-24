@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Security headers, request IDs, rate limiting, and structured logging.
 - Docker, Docker Compose, CI, and release workflow scaffolding.
 - Water outage parser and endpoint for Novoyavorivskvodokanal Telegram posts.
+- Water notices published as pictures are recognized, including their address plates.
+
+### Fixed
+
+- The water status no longer becomes unknown between refreshes or without Redis, and follows Kyiv time in a UTC container.
+- Water notices use the address names of the Android app, so the app can match them to a saved address.
 
 ### Changed
 
@@ -20,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - API routes now include request validation metadata and OpenAPI tags.
 - A group is reported as switched off only while its outage lasts, not for the whole day before it.
 - The home screen still shows water when there is no electricity data, instead of failing with `503`.
+- Different Lvivoblenergo address lookups run in parallel (4 at a time by default), and identical ones share one request.
 - Schedule images are recognized once and in a single Tesseract process per tile set, which greatly reduces CPU load.
 - Schedule times are read more accurately, and unclear groups are read again at a larger scale.
 - Telegram text posts now change the day's schedule (cancellations, restarts, partial limits, extensions), and emergency outages are shown next to it instead of replacing it.

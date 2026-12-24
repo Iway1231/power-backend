@@ -194,7 +194,7 @@ def prepare_tile(tile: np.ndarray, scale: int = 2) -> np.ndarray:
     return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
 
-def ocr_tiles(tiles: List[np.ndarray], scale: int = 2) -> List[str]:
+def ocr_tiles(tiles: List[np.ndarray], scale: int = 2, lang: str = "ukr+eng") -> List[str]:
     """Read all tiles in one Tesseract process so the models load only once."""
     with tempfile.TemporaryDirectory(prefix="power-ocr-") as directory:
         paths = []
@@ -210,7 +210,7 @@ def ocr_tiles(tiles: List[np.ndarray], scale: int = 2) -> List[str]:
 
         raw = pytesseract.image_to_string(
             batch_path,
-            lang="ukr+eng",
+            lang=lang,
             config="--psm 6",
             timeout=TESSERACT_BATCH_TIMEOUT_SECONDS,
         )

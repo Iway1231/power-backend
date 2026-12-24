@@ -1,7 +1,9 @@
 import asyncio
 import copy
 import re
+import ssl
 import time
+from functools import lru_cache
 from typing import Any, Optional
 
 import httpx
@@ -15,7 +17,15 @@ NOT_INCLUDED_TEXT = "Не входить"
 LOE_CACHE_TTL_SECONDS = config.LOE_CACHE_TTL_SECONDS
 _LOE_CACHE: dict[tuple, tuple[float, dict]] = {}
 _redis_store = RedisStore(config.SETTINGS.redis_url, config.SETTINGS.redis_key_prefix)
-_loe_refresh_lock = asyncio.Lock()
+# Requests in progress, so identical lookups share one upstream call.
+_loe_inflight: dict[tuple, asyncio.Task[dict]] = {}
+_loe_upstream_slots = asyncio.Semaphore(config.SETTINGS.loe_max_concurrent_requests)
+
+
+@lru_cache(maxsize=1)
+def _ssl_context() -> ssl.SSLContext:
+    """Load CA certificates once: it is CPU-heavy and blocks the event loop."""
+    return httpx.create_ssl_context()
 
 
 async def fetch_loe_cities(otg_id: Optional[int] = None) -> list[dict]:
@@ -52,43 +62,62 @@ async def fetch_loe_collection(path: str, params: dict) -> dict:
     if cached is not None:
         return cached
 
+    # No await between the cache check and registering the task, so identical
+    # requests cannot start a second refresh.
+    key = get_loe_cache_key(path, params)
+    task = _loe_inflight.get(key)
+    if task is None:
+        task = asyncio.create_task(_refresh_loe_collection(path, params))
+        _loe_inflight[key] = task
+        task.add_done_callback(lambda done: _forget_inflight(key, done))
+
+    # A client that disconnects must not cancel the request others wait for.
+    return copy.deepcopy(await asyncio.shield(task))
+
+
+def _forget_inflight(key: tuple, task: asyncio.Task) -> None:
+    if _loe_inflight.get(key) is task:
+        del _loe_inflight[key]
+    if not task.cancelled():
+        # Mark the error as seen even if every waiting client has disconnected.
+        task.exception()
+
+
+async def _refresh_loe_collection(path: str, params: dict) -> dict:
     shared_key = stable_key("loe", repr(get_loe_cache_key(path, params)))
     shared_cached = await _redis_store.get_json(shared_key)
     if isinstance(shared_cached, dict):
         set_cached_loe_collection(path, params, shared_cached)
         return shared_cached
 
-    async with _loe_refresh_lock:
-        cached = get_cached_loe_collection(path, params)
-        if cached is not None:
-            return cached
-        shared_cached = await _redis_store.get_json(shared_key)
-        if isinstance(shared_cached, dict):
-            set_cached_loe_collection(path, params, shared_cached)
-            return shared_cached
-
-        headers = {
-            "Accept": "application/json, text/plain, */*",
-            "Referer": "https://poweron.loe.lviv.ua/",
-        }
-        try:
-            async with httpx.AsyncClient(
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://poweron.loe.lviv.ua/",
+    }
+    try:
+        # The slot is kept during retry pauses, so a struggling upstream gets fewer requests.
+        async with (
+            _loe_upstream_slots,
+            httpx.AsyncClient(
                 timeout=config.REQUEST_TIMEOUT_SECONDS,
-            ) as client:
-                response = await get_with_retry(
-                    lambda: client.get(f"{BASE_URL}/{path}", params=params, headers=headers),
-                    retries=config.SETTINGS.upstream_retry_attempts,
-                    backoff_seconds=config.SETTINGS.upstream_retry_backoff_seconds,
-                )
-                data = response.json()
-                set_cached_loe_collection(path, params, data)
-                await _redis_store.set_json(shared_key, data, LOE_CACHE_TTL_SECONDS)
-                return data
-        except httpx.HTTPError:
-            stale = get_stale_loe_collection(path, params)
-            if stale is not None:
-                return stale
-            raise
+                verify=_ssl_context(),
+            ) as client,
+        ):
+            response = await get_with_retry(
+                lambda: client.get(f"{BASE_URL}/{path}", params=params, headers=headers),
+                retries=config.SETTINGS.upstream_retry_attempts,
+                backoff_seconds=config.SETTINGS.upstream_retry_backoff_seconds,
+            )
+            data = response.json()
+    except httpx.HTTPError:
+        stale = get_stale_loe_collection(path, params)
+        if stale is not None:
+            return stale
+        raise
+
+    set_cached_loe_collection(path, params, data)
+    await _redis_store.set_json(shared_key, data, LOE_CACHE_TTL_SECONDS)
+    return data
 
 
 def get_loe_cache_key(path: str, params: dict) -> tuple:

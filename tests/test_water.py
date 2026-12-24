@@ -6,7 +6,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from app import water
 from app.water import (
+    build_water_status,
     get_water_status,
     is_water_outage_active,
     is_water_outage_currently_active,
@@ -36,9 +38,9 @@ def test_parse_water_outage_with_restoration_time():
     assert result["date"] == "2026-06-09"
     assert result["from_time"] == "10:00"
     assert result["to_time"] == "17:00"
-    assert "вул. Зелена" in result["locations"]
-    assert "с. Когути" in result["locations"]
-    assert "с. Стені" in result["locations"]
+    assert "Зелена" in result["locations"]
+    assert "Когути" in result["locations"]
+    assert "Стені" in result["locations"]
     assert "готель «Ланцелот»" in result["locations"]
 
 
@@ -85,7 +87,7 @@ def test_parse_water_outage_for_stadnyky_repair_notice():
     assert result["date"] == "2026-10-23"
     assert result["from_time"] == "10:30"
     assert result["to_time"] == "16:00"
-    assert result["locations"] == ["с. Стадники"]
+    assert result["locations"] == ["Стадники"]
 
 
 def test_water_outage_without_date_is_not_accepted():
@@ -104,7 +106,7 @@ def test_unknown_water_location_is_preserved_without_allowlist_filtering():
         "водопостачання у с. Невідоме через ремонтні роботи."
     )
 
-    assert result["locations"] == ["с. Невідоме"]
+    assert result["locations"] == ["Невідоме"]
 
 
 def test_future_water_outage_is_planned_not_current():
@@ -246,3 +248,58 @@ def test_parse_water_outage_with_quarter_k1():
 
     assert result is not None
     assert result["locations"] == ["Житловий масив К1"]
+
+
+def _notice(date, from_time, to_time):
+    return {"type": "WATER_OUTAGE", "date": date, "from_time": from_time, "to_time": to_time}
+
+
+def test_current_outage_wins_over_a_later_one(monkeypatch):
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 11, 0))
+    current = _notice("2026-12-25", "10:00", "16:00")
+    later = _notice("2026-12-27", "09:00", "12:00")
+
+    result = build_water_status([later, current])
+
+    assert (result["date"], result["has_outage"]) == ("2026-12-25", True)
+
+
+def test_notices_with_and_without_a_start_time_can_be_compared(monkeypatch):
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 11, 0))
+
+    result = build_water_status(
+        [_notice("2026-12-25", "15:00", "16:00"), _notice("2026-12-25", None, "19:00")]
+    )
+
+    assert result["type"] == "WATER_OUTAGE"
+
+
+def test_water_clock_is_local_even_when_the_server_runs_in_utc(monkeypatch):
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    expected = datetime.now(timezone.utc).astimezone(ZoneInfo("Europe/Kyiv")).replace(tzinfo=None)
+
+    assert abs((water._now() - expected).total_seconds()) < 5
+
+
+async def test_status_stays_known_without_redis_and_follows_the_clock(monkeypatch):
+    async def fake_fetch(limit=20):
+        return [
+            {
+                "text": "25.12.2026 з 10:00 до 16:00 буде припинено водопостачання у с. Стадники.",
+                "published_at": "2026-12-24T12:00:00+02:00",
+            }
+        ]
+
+    monkeypatch.setattr(water, "fetch_water_posts", fake_fetch)
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 9, 59))
+    assert await refresh_water_status_once()
+    assert (await get_water_status())["has_outage"] is False
+
+    # No new refresh happens, only time passes.
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 10, 1))
+    assert (await get_water_status())["has_outage"] is True
+
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 16, 1))
+    assert (await get_water_status())["type"] == "WATER_STATUS"
