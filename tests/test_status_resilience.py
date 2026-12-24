@@ -94,7 +94,7 @@ async def test_concurrent_status_requests_share_one_refresh(monkeypatch):
 
     parsed = {
         "type": "PLANNED_OUTAGE",
-        "date": datetime.now().date().isoformat(),
+        "date": api.current_status_date(),
         "intervals": [{"from_time": "23:00", "to_time": "23:30", "status": "OFF"}],
         "groups": None,
         "message": "test",
