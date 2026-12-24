@@ -216,3 +216,33 @@ async def test_water_status_handles_unavailable_channel(monkeypatch):
     assert result["type"] == "WATER_STATUS"
     assert result["has_outage"] is None
     assert result["source_available"] is False
+
+
+def test_parse_water_outage_with_quarter_k4():
+    text = (
+        "У зв’язку з плановими ремонтними роботами "
+        "9 листопада 2026 року з 10:00 до 15:00 "
+        "буде тимчасово припинено водопостачання "
+        "споживачам кварталу К-4."
+    )
+
+    result = parse_water_outage(text)
+
+    assert result is not None
+    assert result["date"] == "2026-11-09"
+    assert result["from_time"] == "10:00"
+    assert result["to_time"] == "15:00"
+    assert result["locations"] == ["Житловий масив К-4"]
+
+
+def test_parse_water_outage_with_quarter_k1():
+    text = (
+        "9 листопада 2026 року з 10:00 до 15:00 "
+        "буде тимчасово припинено водопостачання "
+        "споживачам кварталу К1."
+    )
+
+    result = parse_water_outage(text)
+
+    assert result is not None
+    assert result["locations"] == ["Житловий масив К1"]
