@@ -480,3 +480,19 @@ def test_every_group_is_known_after_a_no_outages_notice_and_an_update(channel):
     status = channel([IMAGE_POST, post], "11:05", ocr=notice)
 
     assert states(status, "3.1", "3.2") == ["OFF", "ON"]
+
+
+def test_partly_read_group_keeps_its_hours_and_is_marked(channel):
+    ocr = {**PARTLY_READ, "incomplete": ["1.1"]}
+    named = text_post(f"{DAY}T09:00:00+00:00", "⚡️ з 11:00 відключаємо групу 1.1 по ГПВ.")
+    other = text_post(f"{DAY}T09:00:00+00:00", "⚡️ з 11:00 відключаємо групу 3.1 по ГПВ.")
+    cancel = text_post(f"{DAY}T09:00:00+00:00", "⚡️ відміна всіх обмежень по ГПВ.")
+
+    def is_marked(*posts):
+        status = PowerStatus(**channel([IMAGE_POST, *posts], "11:05", ocr=ocr))
+        return status.groups["1.1"].incomplete
+
+    assert is_marked()
+    assert is_marked(other)
+    assert not is_marked(named)
+    assert not is_marked(cancel)

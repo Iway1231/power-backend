@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -26,9 +26,14 @@ MIN_GROUPS_FOR_SCHEDULE = 6
 # Scales for reading a tile again when its time ranges look garbled.
 REREAD_SCALES = (3, 4)
 
+# Hours are printed in black under a grey heading that sometimes touches them.
+# Making everything lighter than this range white leaves only the hours.
+HOURS_BRIGHTNESS = (20, 170)
+HOURS_SCALE = 3
+
 # Tiles of groups without outages say "Електроенергія є" on a light blue card.
 POWER_ON_RE = re.compile(r"нергія\s+[єеe]\b")
-POWER_ON_COLOR = ((90, 15, 215), (112, 70, 255))
+POWER_ON_COLOR = ((90, 15, 215), (112, 110, 255))
 # The card covers about 60-75% of its tile. A neighbour's card can cover about 25%.
 POWER_ON_MIN_SHARE = 0.4
 
@@ -52,6 +57,11 @@ ROWS = [
     ("6.1", "6.2"),
 ]
 
+Box = Tuple[int, int, int, int]
+
+# The page is white and the cards are darker. Shadows need a stricter limit.
+CARD_BRIGHTNESS_LIMITS = (243, 235)
+
 TIME_SEPARATORS = [
     "\u043f\u043e",  # по
     "\u0448\u043e",  # шо
@@ -67,9 +77,9 @@ TIME_SEPARATORS = [
     "\u2014",
 ]
 TIME_RE = re.compile(
-    r"(\d{1,2})[:.,](\d{2})\s*(?:"
+    r"(\d{1,2})[:.,] ?(\d{2})\s*(?:"
     + "|".join(re.escape(separator) for separator in TIME_SEPARATORS)
-    + r")\s*(\d{1,2})[:.,](\d{2})"
+    + r")\s*(\d{1,2})[:.,] ?(\d{2})"
 )
 
 
@@ -83,8 +93,15 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     if img is None:
         return None
 
-    tiles = split_tiles(img)
+    cards = find_cards(img)
+    if cards and len(cards) != len(GROUP_ORDER):
+        # Some groups are not on the image, so a card's place does not name its group.
+        logger.warning("Expected %d schedule cards, found %d", len(GROUP_ORDER), len(cards))
+        return {"groups": {}, "date": None, "confidence": {"date": 0.0, "groups": 0.0}}
+
+    tiles = split_tiles(img, cards)
     texts = reread_doubtful_tiles(tiles, ocr_tiles(tiles))
+    texts = reread_suspicious_hours(tiles, texts)
 
     # The color alone means nothing on an image that is not a schedule.
     is_schedule = any(extract_intervals(text) or POWER_ON_RE.search(text) for text in texts)
@@ -92,11 +109,15 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     # A group without outages gets an empty list. A group that could not be read
     # is left out, so that it is never reported as having power.
     groups: Dict[str, List[str]] = {}
+    # Groups with some hours read and at least one line that stayed garbled.
+    incomplete: List[str] = []
     for group, tile, text in zip(GROUP_ORDER, tiles, texts, strict=True):
         intervals = extract_intervals(text)
 
         if intervals or (is_schedule and shows_power_on(tile, text)):
             groups[group] = intervals
+        if intervals and is_doubtful_text(text):
+            incomplete.append(group)
 
         logger.debug("[OCR] %s: %s", group, intervals)
         logger.debug("[TXT] %s", text)
@@ -119,12 +140,15 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     unread = [group for group in GROUP_ORDER if group not in groups]
     if groups and unread:
         logger.warning("Schedule groups could not be read: %s", ", ".join(unread))
+    if incomplete:
+        logger.warning("Schedule groups were read only in part: %s", ", ".join(incomplete))
 
     date_confidence = 1.0 if date else 0.0
     groups_confidence = 0.9 if groups else 0.5
 
     return {
         "groups": groups,
+        "incomplete": incomplete,
         "date": date,
         "confidence": {
             "date": date_confidence,
@@ -306,9 +330,53 @@ def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str
                 unresolved.append(index)
         doubtful = unresolved
 
-    if doubtful:
-        names = ", ".join(GROUP_ORDER[index] for index in doubtful)
-        logger.warning("Schedule times are still unclear for groups: %s", names)
+    return result
+
+
+def keep_only_hours(tile: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    levels = np.interp(np.arange(256), HOURS_BRIGHTNESS, (0, 255)).astype(np.uint8)
+    return cv2.cvtColor(cv2.LUT(gray, levels), cv2.COLOR_GRAY2BGR)
+
+
+def reread_suspicious_hours(tiles: List[np.ndarray], texts: List[str]) -> List[str]:
+    """Read some tiles again without the heading, which can garble the first hours.
+
+    These are tiles that are still doubtful and tiles where an interval differs
+    from another group's interval only in its start or only in its end, such as
+    08:00-13:00 next to 08:00-12:00. That can be correct, so the new reading is
+    used only when it consists of hours that other groups have too.
+    """
+    hours = [set(extract_intervals(text)) for text in texts]
+    if sum(1 for intervals in hours if intervals) < 2:
+        return texts
+
+    others = [
+        set().union(*(hours[other] for other in range(len(hours)) if other != index))
+        for index in range(len(hours))
+    ]
+
+    def is_suspicious(index: int) -> bool:
+        return is_doubtful_text(texts[index]) or any(
+            (own[:5] == known[:5]) != (own[6:] == known[6:])
+            for own in hours[index] - others[index]
+            for known in others[index]
+        )
+
+    suspicious = [index for index in range(len(texts)) if is_suspicious(index)]
+    if not suspicious:
+        return texts
+
+    result = list(texts)
+    new_texts = ocr_tiles([keep_only_hours(tiles[index]) for index in suspicious], HOURS_SCALE)
+    for index, new_text in zip(suspicious, new_texts, strict=True):
+        intervals = set(extract_intervals(new_text))
+        if (
+            not is_doubtful_text(new_text)
+            and len(intervals) >= max(1, len(hours[index]))
+            and hours[index] & others[index] <= intervals <= others[index] | hours[index]
+        ):
+            result[index] = new_text
     return result
 
 
@@ -331,6 +399,8 @@ def fix_time(h: str, m: str) -> Optional[str]:
         h = int(h)
         m = int(m)
 
+        if h == 24 and m == 0:
+            return "23:59"  # How the channel usually writes the end of the day.
         if 0 <= h <= 23 and 0 <= m <= 59:
             return f"{h:02d}:{m:02d}"
     except (ValueError, TypeError):
@@ -363,7 +433,12 @@ def _time_to_minutes(value: str) -> Optional[int]:
 # ======================================================
 
 
-def split_tiles(img: np.ndarray) -> List[np.ndarray]:
+def split_tiles(img: np.ndarray, cards: Optional[List[Box]] = None) -> List[np.ndarray]:
+    """Cut the image into one tile per group, in the order of GROUP_ORDER."""
+    if cards:
+        return [img[y : y + h, x : x + w] for x, y, w, h in cards]
+
+    # The margins differ between images, so equal parts are only a guess.
     h, w, _ = img.shape
     grid = img[int(h * 0.17) : h, 0:w]
     gh, gw, _ = grid.shape
@@ -373,6 +448,37 @@ def split_tiles(img: np.ndarray) -> List[np.ndarray]:
         for c in range(2):
             tiles.append(grid[r * gh // 6 : (r + 1) * gh // 6, c * gw // 2 : (c + 1) * gw // 2])
     return tiles
+
+
+def find_cards(img: np.ndarray) -> Optional[List[Box]]:
+    """Find the grey or blue group cards on the white page, row by row.
+
+    Returns None unless the cards form at least three full rows of two.
+    """
+    height, width, _ = img.shape
+    darkest_channel = img.min(axis=2)
+    boxes: List[Box] = []
+    for limit in CARD_BRIGHTNESS_LIMITS:
+        mask = (darkest_channel < limit).astype(np.uint8)
+        # Cut thin bridges, such as shadows, between neighbouring cards.
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=4)
+        for x, y, w, h in stats[1:, :4].tolist():
+            if not (0.3 * width < w < 0.52 * width and 0.07 * height < h < 0.2 * height):
+                continue
+            if not any(abs(x - box[0]) < w / 2 and abs(y - box[1]) < h / 2 for box in boxes):
+                boxes.append((x, y, w, h))
+        if len(boxes) >= len(GROUP_ORDER):
+            break
+
+    if len(boxes) < 6 or len(boxes) % 2:
+        return None
+    boxes.sort(key=lambda box: box[1])
+    rows = [sorted(boxes[i : i + 2]) for i in range(0, len(boxes), 2)]
+    for left, right in rows:
+        if abs(left[1] - right[1]) > left[3] / 2 or left[0] + left[2] / 2 > right[0]:
+            return None
+    return [box for row in rows for box in row]
 
 
 def restore_rows(groups: Dict[str, List[str]]) -> Dict[str, List[str]]:

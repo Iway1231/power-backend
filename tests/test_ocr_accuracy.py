@@ -23,6 +23,28 @@ def test_every_group_matches_the_published_schedule(date):
     assert result["groups"] == expected["groups"]
 
 
+@pytest.mark.parametrize("post", [195, 251, 264, 414, 417, 491, 494])
+def test_channel_image_that_used_to_be_misread(post):
+    """Images named after their channel posts, with hours copied from the pictures.
+
+    414, 417, 491, 494: uneven margins. 251, 264: the heading touches the hours.
+    195: hours until 24:00, and group 5.1 can be read only in part.
+    """
+    with open(f"tests/expected/channel/{post}.json", encoding="utf-8") as file:
+        expected = json.load(file)
+
+    result = ocr.extract_schedule_from_image(f"tests/images/channel/{post}.jpg")
+
+    assert {key: result[key] for key in expected} == expected
+
+
+def test_image_without_some_groups_is_not_used():
+    # The picture starts with group 2.1, so its rows do not match the usual ones.
+    result = ocr.extract_schedule_from_image("tests/images/channel/178.jpg")
+
+    assert result["groups"] == {}
+
+
 @pytest.mark.parametrize(
     "line",
     ["з 12:00) по 16:00", "з 12200 по 16:00", "з 20:(м) по 23:59", "з 16:00 по 20:09"],
@@ -85,5 +107,45 @@ def test_unrelated_image_is_not_read_again(monkeypatch):
     calls = fake_readings(monkeypatch, {})
 
     ocr.reread_doubtful_tiles(TILES, ["телефон 0671234567", ""])
+
+    assert calls == []
+
+
+def reread_first_tile(monkeypatch, own, others, new_text):
+    calls = fake_readings(monkeypatch, {ocr.HOURS_SCALE: new_text})
+    texts = ocr.reread_suspicious_hours(TILES, [own, others])
+    return ocr.extract_intervals(texts[0]), calls
+
+
+def test_hours_almost_like_those_of_another_group_are_read_again(monkeypatch):
+    hours, calls = reread_first_tile(
+        monkeypatch, "з 08:00 по 13:00", "з 08:00 по 12:00", "з 08:00 по 12:00"
+    )
+
+    assert hours == ["08:00-12:00"]
+    assert calls[0] == (2, ocr.HOURS_SCALE)
+
+
+def test_own_hours_stay_when_the_new_reading_has_unusual_ones(monkeypatch):
+    hours, _ = reread_first_tile(
+        monkeypatch, "з 08:00 по 13:00", "з 08:00 по 12:00", "з 08:00 по 18:00"
+    )
+
+    assert hours == ["08:00-13:00"]
+
+
+def test_garbled_line_is_repaired_only_without_losing_hours(monkeypatch):
+    garbled = "з 12200 по 16:00\nз 20:00 по 23:59"
+    others = "з 12:00 по 16:00\nз 20:00 по 23:59"
+
+    assert reread_first_tile(monkeypatch, garbled, others, others)[0] == [
+        "12:00-16:00",
+        "20:00-23:59",
+    ]
+    assert reread_first_tile(monkeypatch, garbled, others, "з 12:00 по 16:00")[0] == ["20:00-23:59"]
+
+
+def test_different_hours_are_not_read_again(monkeypatch):
+    _, calls = reread_first_tile(monkeypatch, "з 08:00 по 12:00", "з 12:00 по 16:00", "")
 
     assert calls == []

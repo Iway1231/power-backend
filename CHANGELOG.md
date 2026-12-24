@@ -21,6 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Water notices use the address names of the Android app, so the app can match them to a saved address.
 
 - A schedule group that could not be read from the image is reported as `UNKNOWN` instead of having power.
+- Schedule cards are found on the image itself, so uneven margins no longer give a group the hours of its neighbour.
+- Hours touched by the heading, hours until 24:00, and hours with a stray space are read correctly.
+- A group whose hours were read only in part is marked `incomplete`, and the rest of its day is unknown instead of having power.
 
 ### Changed
 

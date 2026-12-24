@@ -10,7 +10,7 @@ import threading
 import time
 import weakref
 from datetime import date, datetime, timedelta
-from typing import Annotated, Dict, List, Optional
+from typing import Annotated, Collection, Dict, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -46,6 +46,7 @@ from app.schedule_updates import (
     is_full_cancellation,
     is_schedule_related,
     parse_schedule_update,
+    still_unclear,
 )
 from app.telegram_html import fetch_latest_posts
 from app.water import get_water_status
@@ -77,6 +78,7 @@ STATUS_MAX_AGE_SECONDS = (
 POWER_SCHEDULE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_FAILURE_RETRY_SECONDS = 60 * 60
+INCOMPLETE_SCHEDULE_NOTE = "Графік прочитано не повністю, можливі ще відключення"
 # A schedule image is about its own or the next day, so older ones are useless.
 IMAGE_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 _logged_unknown_posts: dict[str, None] = {}
@@ -381,8 +383,13 @@ def get_app_bootstrap():
     }
 
 
-def build_group_state(groups: Dict[str, List[str]]) -> Dict[str, dict]:
-    """Describe every group. An empty list means no outages; a missing group is unknown."""
+def build_group_state(
+    groups: Dict[str, List[str]], incomplete: Collection[str] = ()
+) -> Dict[str, dict]:
+    """Describe every group. An empty list means no outages; a missing group is unknown.
+
+    Groups in ``incomplete`` may have more outages than listed.
+    """
     result = {}
     for g in GROUP_ORDER:
         if g not in groups:
@@ -393,6 +400,8 @@ def build_group_state(groups: Dict[str, List[str]]) -> Dict[str, dict]:
             "status": "OFF" if outages else "ON",
             "outages": outages,
         }
+        if g in incomplete:
+            result[g]["incomplete"] = True
     return result
 
 
@@ -483,7 +492,7 @@ def _overall_confidence(conf) -> float:
 def _ocr_cache_key(image_digest: str) -> str:
     # The result depends only on the image bytes. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v5:{image_digest}"
+    return f"ocr:v6:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -558,7 +567,7 @@ def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]
 
     return {
         "type": "GROUP_SCHEDULE",
-        "groups": build_group_state(raw_groups),
+        "groups": build_group_state(raw_groups, ocr.get("incomplete") or ()),
         "date": merge_date(ocr.get("date"), post_date),
         "confidence": _overall_confidence(ocr.get("confidence", 0.8)),
     }
@@ -793,13 +802,16 @@ def build_my_naftogaz_status(
         outages = sorted(
             {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
         )
-        if not outages and group_status.get("status", "UNKNOWN") == "UNKNOWN":
+        incomplete = bool(group_status.get("incomplete"))
+        if not outages and (incomplete or group_status.get("status", "UNKNOWN") == "UNKNOWN"):
             return {
                 **build_personal_status_error(
                     "naftogaz",
                     f"Стан групи {group} невідомий",
                     "Стан світла невідомий",
-                    f"Не вдалося прочитати групу {group} на графіку",
+                    f"Графік групи {group} прочитано не повністю"
+                    if incomplete
+                    else f"Не вдалося прочитати групу {group} на графіку",
                     [build_detail("Група", group), build_detail("Дата", status.get("date"))],
                 ),
                 "group": group,
@@ -823,7 +835,9 @@ def build_my_naftogaz_status(
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
                 build_detail("Інтервали", outages),
+                *([build_detail("Примітка", INCOMPLETE_SCHEDULE_NOTE)] if incomplete else []),
             ],
+            **({"incomplete": True} if incomplete else {}),
             "message": "Є відключення" if has_outage else "Відключень не заплановано",
             "date": status.get("date"),
             "source_type": status.get("type"),
@@ -1380,12 +1394,18 @@ def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optiona
             for group, value in (status.get("groups") or {}).items()
             if value.get("status") != "UNKNOWN"
         }
+    incomplete = [
+        group for group, value in (status.get("groups") or {}).items() if value.get("incomplete")
+    ]
     now = _current_local_datetime()
     minutes = now.hour * 60 + now.minute if status.get("date") == now.date().isoformat() else 0
     changed_at = _published_local_datetime(updates[-1]["published_at"])
     status.update(
         type="GROUP_SCHEDULE",
-        groups=build_group_state(apply_schedule_updates(outages, updates, minutes)),
+        groups=build_group_state(
+            apply_schedule_updates(outages, updates, minutes),
+            still_unclear(incomplete, updates, minutes),
+        ),
         message=f"Графік змінено за повідомленням від {changed_at:%H:%M}",
     )
     return status
