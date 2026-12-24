@@ -32,3 +32,10 @@ def clean_ocr_cache():
     api._ocr_memory_cache.clear()
     api._ocr_retry_at.clear()
     yield
+
+
+@pytest.fixture(autouse=True)
+def clean_water_notices(monkeypatch):
+    from app import water
+
+    monkeypatch.setattr(water, "_memory_notices", None)

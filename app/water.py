@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from bs4 import BeautifulSoup
@@ -18,6 +20,13 @@ router = APIRouter(prefix="/water", tags=["water"])
 _redis_store = RedisStore(config.SETTINGS.redis_url, config.SETTINGS.redis_key_prefix)
 _water_refresh_lock = asyncio.Lock()
 logger = logging.getLogger(__name__)
+
+NOTICES_KEY = "water:notices:v1"
+# The refresh runs every 5 minutes. Keep the last good result through a few
+# failed refreshes instead of reporting an unknown status between them.
+NOTICES_TTL_SECONDS = 30 * 60
+# Works without Redis too: (time.monotonic() when it expires, notices).
+_memory_notices: Optional[tuple[float, list[dict]]] = None
 
 MONTHS = {
     "січня": 1,
@@ -240,8 +249,16 @@ def extract_water_locations(text: str) -> list[str]:
     return locations
 
 
+def _now() -> datetime:
+    """Return the local wall-clock time; containers usually run in UTC."""
+    try:
+        return datetime.now(ZoneInfo(config.TIMEZONE)).replace(tzinfo=None)
+    except ZoneInfoNotFoundError:
+        return datetime.now()
+
+
 def is_water_outage_active(outage: dict, now: Optional[datetime] = None) -> bool:
-    now = now or datetime.now()
+    now = now or _now()
     date = outage.get("date")
     to_time = outage.get("to_time") or "23:59"
     try:
@@ -267,15 +284,55 @@ def is_water_outage_currently_active(outage: dict, now: Optional[datetime] = Non
 
     if ends_at <= starts_at:
         return False
-    current = now or datetime.now()
+    current = now or _now()
     return starts_at <= current < ends_at
+
+
+def build_water_status(notices: list[dict]) -> dict:
+    """Pick the notice that matters now: a current outage, then the nearest one.
+
+    This runs on every request, so an outage starts and ends on time even
+    between refreshes.
+    """
+    relevant = []
+    for notice in notices:
+        if not is_water_outage_active(notice):
+            continue
+        has_times = notice.get("from_time") and notice.get("to_time")
+        has_outage = is_water_outage_currently_active(notice) if has_times else None
+        relevant.append({**notice, "has_outage": has_outage})
+
+    if relevant:
+        return min(
+            relevant,
+            key=lambda item: (
+                item["has_outage"] is not True,
+                item["date"],
+                item.get("from_time") or "",
+            ),
+        )
+
+    return {
+        "operator": "Новояворівськводоканал",
+        "type": "WATER_STATUS",
+        "has_outage": False,
+        "message": "Актуальних повідомлень про відключення води немає",
+        "channel": "vodocanal_nya",
+    }
+
+
+async def _load_notices() -> Optional[list[dict]]:
+    if _memory_notices is not None and time.monotonic() < _memory_notices[0]:
+        return _memory_notices[1]
+    cached = await _redis_store.get_json(NOTICES_KEY)
+    return cached if isinstance(cached, list) else None
 
 
 @router.get("/status")
 async def get_cached_water_status():
-    cached = await _redis_store.get_json("status:water")
-    if isinstance(cached, dict):
-        return cached
+    notices = await _load_notices()
+    if notices is not None:
+        return build_water_status(notices)
     return {
         "operator": "Новояворівськводоканал",
         "type": "WATER_STATUS",
@@ -291,58 +348,28 @@ async def get_water_status():
 
 
 async def refresh_water_status_once() -> bool:
-    """Refresh water status for the shared background refresh loop."""
+    """Refresh water notices for the shared background refresh loop."""
+    global _memory_notices
     if _water_refresh_lock.locked():
         logger.info("Skipping water refresh while another refresh is running")
         return False
 
     async with _water_refresh_lock:
-        result = await _fetch_water_status()
-        if result.get("source_available") is False:
+        try:
+            posts = await fetch_water_posts(limit=20)
+        except httpx.HTTPError as exc:
+            logger.warning("Water Telegram channel is unavailable: %s", exc)
             return False
-        await _redis_store.set_json("status:water", result, config.STATUS_CACHE_TTL_SECONDS)
+        notices = await _collect_notices(posts)
+        _memory_notices = (time.monotonic() + NOTICES_TTL_SECONDS, notices)
+        await _redis_store.set_json(NOTICES_KEY, notices, NOTICES_TTL_SECONDS)
         return True
 
 
-async def _fetch_water_status():
-    try:
-        posts = await fetch_water_posts(limit=20)
-    except httpx.HTTPError as exc:
-        logger.warning("Water Telegram channel is unavailable: %s", exc)
-        return {
-            "operator": "Новояворівськводоканал",
-            "type": "WATER_STATUS",
-            "has_outage": None,
-            "message": "Не вдалося оновити повідомлення водоканалу",
-            "channel": "vodocanal_nya",
-            "source_available": False,
-        }
-
-    active_outages = []
-
+async def _collect_notices(posts: list[dict]) -> list[dict]:
+    notices = []
     for post in posts:
-        outage = parse_water_outage(
-            post.get("text", ""),
-            post.get("published_at"),
-        )
-        if outage and is_water_outage_active(outage):
-            outage["has_outage"] = (
-                is_water_outage_currently_active(outage)
-                if outage.get("from_time") and outage.get("to_time")
-                else None
-            )
-            active_outages.append(outage)
-
-    if active_outages:
-        return max(
-            active_outages,
-            key=lambda item: (item["date"], item["from_time"]),
-        )
-
-    return {
-        "operator": "Новояворівськводоканал",
-        "type": "WATER_STATUS",
-        "has_outage": False,
-        "message": "Актуальних повідомлень про відключення води немає",
-        "channel": "vodocanal_nya",
-    }
+        notice = parse_water_outage(post.get("text", ""), post.get("published_at"))
+        if notice and is_water_outage_active(notice):
+            notices.append(notice)
+    return notices
