@@ -46,6 +46,8 @@ GET /api/v1/mobile/home?operator=loe&city=Шкло&street=1-го%20Травня&
 
 `/mobile/home` returns `schema_version`, `updated_at`, `overall_status`, `primary`, and `sections`. Each section contains `id`, `label`, `operator`, `has_outage`, `status`, `title`, `subtitle`, `details`, `date`, `outages`, `intervals`, `source_available`, and `source`.
 
+When the electricity source has no data, `/mobile/home` still returns `200` with the other sections: the electricity section has `status` `UNKNOWN`, `has_outage` `null`, and `source_available` `false`. `/status` and `/my-status` return `503` in that case.
+
 ## Error Contract
 
 All errors use this shape:

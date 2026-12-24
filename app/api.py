@@ -610,6 +610,21 @@ def build_personal_status_error(
     }
 
 
+def build_electricity_unavailable(operator: str, group: Optional[str]) -> dict:
+    """Electricity section for the home screen when its source has no data."""
+    return {
+        **build_personal_status_error(
+            operator,
+            "Дані про електропостачання тимчасово недоступні",
+            "Немає даних про світло",
+            "Поточний стан тимчасово не підтверджено",
+            [build_detail("Група", group)] if group else None,
+        ),
+        "group": group,
+        "source_available": False,
+    }
+
+
 def infer_status(has_outage) -> str:
     if has_outage is True:
         return "OFF"
@@ -1591,13 +1606,20 @@ async def get_mobile_home(
     building: Annotated[Optional[str], Query(max_length=40)] = None,
     include_water: bool = True,
 ):
-    electricity = await get_my_status(
-        operator=operator,
-        group=group,
-        city=city,
-        street=street,
-        building=building,
-    )
+    try:
+        electricity = await get_my_status(
+            operator=operator,
+            group=group,
+            city=city,
+            street=street,
+            building=building,
+        )
+    except (HTTPException, httpx.HTTPError) as exc:
+        if isinstance(exc, HTTPException) and exc.status_code != 503:
+            raise
+        # Missing electricity data must not hide the rest of the screen.
+        logger.warning("Electricity status unavailable for the home screen: %s", exc)
+        electricity = build_electricity_unavailable(operator, group)
     water = await get_water_status() if include_water else None
     return build_mobile_home_response(electricity, water)
 
