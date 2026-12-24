@@ -23,6 +23,9 @@ TESSERACT_BATCH_TIMEOUT_SECONDS = 120
 # notice, which has to be ruled out before the intervals can be trusted.
 MIN_GROUPS_FOR_SCHEDULE = 6
 
+# Scales for reading a tile again when its time ranges look garbled.
+REREAD_SCALES = (3, 4)
+
 # Extra OpenMP threads cost much more CPU time than they save on small images.
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
@@ -74,8 +77,11 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     if img is None:
         return None
 
+    tiles = split_tiles(img)
+    texts = reread_doubtful_tiles(tiles, ocr_tiles(tiles))
+
     groups: Dict[str, List[str]] = {}
-    for group, text in zip(GROUP_ORDER, ocr_tiles(split_tiles(img)), strict=True):
+    for group, text in zip(GROUP_ORDER, texts, strict=True):
         intervals = extract_intervals(text)
 
         if intervals:
@@ -181,18 +187,20 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
 # ======================================================
 
 
-def prepare_tile(tile: np.ndarray) -> np.ndarray:
-    tile = cv2.resize(tile, None, fx=2, fy=2)
-    return cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+def prepare_tile(tile: np.ndarray, scale: int = 2) -> np.ndarray:
+    # Cubic scaling keeps small digits sharp. With linear scaling Tesseract
+    # misreads some of them, for example 00 as 09.
+    gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+    return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
 
-def ocr_tiles(tiles: List[np.ndarray]) -> List[str]:
+def ocr_tiles(tiles: List[np.ndarray], scale: int = 2) -> List[str]:
     """Read all tiles in one Tesseract process so the models load only once."""
     with tempfile.TemporaryDirectory(prefix="power-ocr-") as directory:
         paths = []
         for index, tile in enumerate(tiles):
             path = os.path.join(directory, f"{index}.png")
-            if not cv2.imwrite(path, prepare_tile(tile)):
+            if not cv2.imwrite(path, prepare_tile(tile, scale)):
                 raise RuntimeError("Could not write an OCR tile")
             paths.append(path)
 
@@ -216,6 +224,56 @@ def ocr_tiles(tiles: List[np.ndarray]) -> List[str]:
         # A shifted page would assign outages to the wrong group.
         raise RuntimeError(f"Expected {len(tiles)} OCR pages, got {len(pages)}")
     return pages
+
+
+def is_doubtful_text(text: str) -> bool:
+    """Return whether a tile seems to contain a time range that was misread."""
+    if "немає" in text and not extract_intervals(text):
+        return True
+
+    for line in text.splitlines():
+        # A time range has eight digits. Allow for some of them being garbled.
+        if len(re.findall(r"\d", line)) < 5:
+            continue
+        intervals = extract_intervals(line)
+        if not intervals or not all(has_usual_minutes(interval) for interval in intervals):
+            return True
+    return False
+
+
+def has_usual_minutes(interval: str) -> bool:
+    """Schedules use round minutes, and 23:59 for the end of the day."""
+    return all(time == "23:59" or int(time.split(":")[1]) % 5 == 0 for time in interval.split("-"))
+
+
+def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str]:
+    """Read only the tiles with a garbled time range again, at larger scales.
+
+    A new reading is used only when it is clean and keeps every interval that
+    was already read reliably. Otherwise the first reading stays.
+    """
+    if not any(extract_intervals(text) for text in texts):
+        return texts  # Not a schedule, so there is nothing to repair.
+
+    result = list(texts)
+    doubtful = [index for index, text in enumerate(texts) if is_doubtful_text(text)]
+    for scale in REREAD_SCALES:
+        if not doubtful:
+            break
+        new_texts = ocr_tiles([tiles[index] for index in doubtful], scale)
+        unresolved = []
+        for index, new_text in zip(doubtful, new_texts, strict=True):
+            reliable = {i for i in extract_intervals(texts[index]) if has_usual_minutes(i)}
+            if not is_doubtful_text(new_text) and reliable <= set(extract_intervals(new_text)):
+                result[index] = new_text
+            else:
+                unresolved.append(index)
+        doubtful = unresolved
+
+    if doubtful:
+        names = ", ".join(GROUP_ORDER[index] for index in doubtful)
+        logger.warning("Schedule times are still unclear for groups: %s", names)
+    return result
 
 
 def extract_intervals(text: str) -> List[str]:
