@@ -47,6 +47,7 @@ TIME_SEPARATORS = [
     "\u043f\u043e",  # по
     "\u0448\u043e",  # шо
     "\u0442\u043e",  # то
+    "\u0434\u043e",  # до
     "ho",
     "no",
     "mo",
@@ -85,12 +86,14 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
 
     # Reading the full page is the most expensive single step, so skip it when
     # the tiles already show a schedule.
-    if len(groups) < MIN_GROUPS_FOR_SCHEDULE and detect_no_outages(img):
+    notice_day = detect_no_outages(img) if len(groups) < MIN_GROUPS_FOR_SCHEDULE else None
+    if notice_day:
         return {
             "groups": {},
             "date": None,
             "confidence": {"date": 0.0, "groups": 0.9},
             "type": "NO_OUTAGES",
+            "day": notice_day,
         }
 
     date = extract_date_strict(img)
@@ -109,14 +112,22 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     }
 
 
-def detect_no_outages(img: np.ndarray) -> bool:
+def detect_no_outages(img: np.ndarray) -> Optional[str]:
+    """Return which day a "no outages" notice is about, or None for other images.
+
+    The notice has no date, only "today" or "tomorrow".
+    """
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     text = pytesseract.image_to_string(
         gray, lang="ukr+eng", config="--psm 6", timeout=TESSERACT_TIMEOUT_SECONDS
     ).lower()
     normalized = re.sub(r"\s+", " ", text)
-    return "без стабілізаційних" in normalized and "відключень" in normalized
+    if "без стабілізаційних" not in normalized or "відключень" not in normalized:
+        return None
+    if "завтра" in normalized:
+        return "tomorrow"
+    return "today" if "сьогодні" in normalized else "unknown"
 
 
 # ======================================================

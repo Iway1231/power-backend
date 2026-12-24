@@ -219,6 +219,7 @@ app/
   middleware.py       # request IDs, security headers, rate limiting
   ocr.py              # OCR schedule parsing
   parser.py           # text post parsing
+  schedule_updates.py # schedule changes announced in text posts
   telegram_html.py    # Telegram public HTML reader
   water.py            # water outage parser and endpoint
 tests/                # regression and route tests

@@ -41,6 +41,12 @@ from app.models import PowerStatus
 from app.ocr import extract_schedule_from_image
 from app.parser import parse_power_text
 from app.redis_store import RedisStore
+from app.schedule_updates import (
+    apply_schedule_updates,
+    is_full_cancellation,
+    is_schedule_related,
+    parse_schedule_update,
+)
 from app.telegram_html import fetch_latest_posts
 from app.water import get_water_status
 
@@ -71,6 +77,9 @@ STATUS_MAX_AGE_SECONDS = (
 POWER_SCHEDULE_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
 OCR_FAILURE_RETRY_SECONDS = 60 * 60
+# A schedule image is about its own or the next day, so older ones are useless.
+IMAGE_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
+_logged_unknown_posts: dict[str, None] = {}
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -470,7 +479,7 @@ def _overall_confidence(conf) -> float:
 def _ocr_cache_key(image_digest: str) -> str:
     # The result depends only on the image bytes. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v2:{image_digest}"
+    return f"ocr:v3:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -520,9 +529,18 @@ async def recognize_image(image_path: str, cache_key: Optional[str]) -> Optional
     return await asyncio.shield(task)
 
 
+def _notice_date(day: object, post_date: Optional[str]) -> Optional[str]:
+    """Date an undated "today/tomorrow without outages" image by its post."""
+    offset = {"today": 0, "tomorrow": 1}.get(day) if isinstance(day, str) else None
+    published = _published_local_datetime(post_date)
+    if offset is None or published is None:
+        return None
+    return (published.date() + timedelta(days=offset)).isoformat()
+
+
 def build_status_from_ocr(ocr: dict, post_date: Optional[str]) -> Optional[dict]:
     if ocr.get("type") == "NO_OUTAGES":
-        date = merge_date(ocr.get("date"), post_date)
+        date = merge_date(ocr.get("date"), post_date) or _notice_date(ocr.get("day"), post_date)
         return {
             "type": "DAILY_STATUS",
             "message": "Відключень не заплановано",
@@ -691,6 +709,33 @@ def build_mobile_home_response(electricity: dict, water: Optional[dict] = None) 
     }
 
 
+def match_planned_intervals(
+    status: dict,
+    group: str,
+    city: Optional[str],
+    street: Optional[str],
+    building: Optional[str],
+) -> List[dict]:
+    """Outages outside the schedule that affect this group or address."""
+    matching_intervals = []
+    for interval in status.get("intervals") or []:
+        naftogaz = interval.get("naftogaz") or {}
+        group_match = naftogaz.get("group") == group or group in (naftogaz.get("groups") or [])
+        if not group_match:
+            group_match = any(
+                (settlement.get("naftogaz") or {}).get("group") == group
+                for settlement in interval.get("settlements") or []
+            )
+        address_targets = interval.get("addresses") or []
+        if address_targets and city and street and building:
+            if any(address_matches(target, city, street, building) for target in address_targets):
+                matching_intervals.append(interval)
+            continue
+        if group_match:
+            matching_intervals.append(interval)
+    return matching_intervals
+
+
 def build_my_naftogaz_status(
     status: dict,
     group: str,
@@ -716,6 +761,19 @@ def build_my_naftogaz_status(
         outages = active_schedule_intervals(
             status.get("date"), group_status.get("outages") or [], now=now
         )
+        # An emergency can switch a group off outside its scheduled hours.
+        extra_intervals = [
+            interval
+            for interval in match_planned_intervals(status, group, city, street, building)
+            if is_schedule_interval_active(
+                status.get("date"),
+                f"{interval.get('from_time')}-{interval.get('to_time')}",
+                now=now,
+            )
+        ]
+        outages = sorted(
+            {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
+        )
         has_outage = bool(outages)
         return {
             "operator": "naftogaz",
@@ -723,6 +781,7 @@ def build_my_naftogaz_status(
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "outages": outages,
+            **({"intervals": extra_intervals} if extra_intervals else {}),
             "title": "Зараз є відключення" if has_outage else "Світло має бути",
             "subtitle": f"Група {group}: {', '.join(outages)}"
             if has_outage
@@ -738,25 +797,7 @@ def build_my_naftogaz_status(
         }
 
     if status.get("type") == "PLANNED_OUTAGE":
-        matching_intervals = []
-        for interval in status.get("intervals") or []:
-            naftogaz = interval.get("naftogaz") or {}
-            group_match = naftogaz.get("group") == group or group in (naftogaz.get("groups") or [])
-            if not group_match:
-                group_match = any(
-                    (settlement.get("naftogaz") or {}).get("group") == group
-                    for settlement in interval.get("settlements") or []
-                )
-            address_targets = interval.get("addresses") or []
-            if address_targets and city and street and building:
-                if any(
-                    address_matches(target, city, street, building) for target in address_targets
-                ):
-                    matching_intervals.append(interval)
-                continue
-            if group_match:
-                matching_intervals.append(interval)
-
+        matching_intervals = match_planned_intervals(status, group, city, street, building)
         has_outage = bool(matching_intervals)
         return {
             "operator": "naftogaz",
@@ -1072,7 +1113,11 @@ def _status_record_payload(parsed: dict, published_at: Optional[str]) -> dict:
         "updatedAt": datetime.now().isoformat(),
         "confidence": parsed.get("confidence", 1.0),
     }
-    return {"status": status, "published_at": published_at}
+    record = {"status": status, "published_at": published_at}
+    if parsed.get("base"):
+        # The schedule before updates: later refreshes replay updates over it.
+        record["base"] = parsed["base"]
+    return record
 
 
 def _published_timestamp(value: object) -> Optional[float]:
@@ -1082,6 +1127,12 @@ def _published_timestamp(value: object) -> Optional[float]:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _published_local_datetime(value: object) -> Optional[datetime]:
+    if _published_timestamp(value) is None:
+        return None
+    return _current_local_datetime(datetime.fromisoformat(value.replace("Z", "+00:00")))
 
 
 def _should_replace_publication(
@@ -1161,6 +1212,14 @@ def _write_dated_record(status_date: str, record: dict) -> bool:
         return False
 
 
+def _same_record(first: dict, second: dict) -> bool:
+    def content(record: dict) -> dict:
+        status = {k: v for k, v in record.get("status", {}).items() if k != "updatedAt"}
+        return {"status": status, "base": record.get("base")}
+
+    return content(first) == content(second)
+
+
 async def save_dated_status(parsed: dict, published_at: Optional[str]) -> bool:
     status_date = _valid_status_date(parsed.get("date"))
     if status_date is None:
@@ -1171,7 +1230,12 @@ async def save_dated_status(parsed: dict, published_at: Optional[str]) -> bool:
     if existing is not None and not _should_replace_publication(
         existing.get("published_at"), published_at
     ):
-        return False
+        # The same posts can give a better result once the image is recognized
+        # or an emergency outage is over, but an older source never wins.
+        if _published_timestamp(existing.get("published_at")) != _published_timestamp(
+            published_at
+        ) or _same_record(existing, candidate):
+            return False
 
     if not _write_dated_record(status_date, candidate):
         return False
@@ -1190,6 +1254,103 @@ async def save_dated_status(parsed: dict, published_at: Optional[str]) -> bool:
     return True
 
 
+def _is_old_post(post: dict) -> bool:
+    published = _published_timestamp(post.get("published_at"))
+    if published is None:
+        return False
+    return _current_local_datetime().timestamp() - published > IMAGE_MAX_AGE_SECONDS
+
+
+def _log_unknown_post(post: dict) -> None:
+    """Report a schedule post that was not understood, once per post."""
+    post_id = str(post.get("post_id"))
+    if post_id in _logged_unknown_posts:
+        return
+    _logged_unknown_posts[post_id] = None
+    while len(_logged_unknown_posts) > 64:
+        _logged_unknown_posts.pop(next(iter(_logged_unknown_posts)))
+    logger.warning(
+        "Schedule post %s was not understood and is ignored: %s", post_id, post["text"][:200]
+    )
+
+
+def _has_usable_text_schedule(parsed: dict) -> bool:
+    """Reject group schedules that the parser only guessed from loose times."""
+    if parsed.get("type") != "GROUP_SCHEDULE":
+        return True
+    groups = parsed.get("groups") or {}
+    return bool(groups) and all(isinstance(value, dict) for value in groups.values())
+
+
+def _stored_base(record: Optional[dict]) -> Optional[dict]:
+    base = record.get("base") if isinstance(record, dict) else None
+    if isinstance(base, dict) and isinstance(base.get("status"), dict):
+        return {"status": base["status"], "published_at": base.get("published_at")}
+    return None
+
+
+def compose_day_status(
+    base: Optional[dict], updates: List[dict], planned: List[dict]
+) -> Optional[tuple[dict, Optional[str]]]:
+    """Combine a day's schedule with later updates and separate outages.
+
+    Returns the status and the time of the newest post it is based on.
+    """
+
+    def timestamp(item: dict) -> float:
+        return _published_timestamp(item["published_at"]) or float("-inf")
+
+    if base is not None:
+        # A new image already includes everything announced before it.
+        updates = [item for item in updates if timestamp(item) > timestamp(base)]
+    updates = sorted(updates, key=timestamp)
+    planned = sorted(planned, key=timestamp)
+    intervals: List[dict] = []
+    for item in planned:
+        if is_planned_outage_active(item["status"]):
+            intervals.extend(i for i in item["status"]["intervals"] if i not in intervals)
+
+    status = _apply_updates_to_base(base, updates)
+    if status is None:
+        active = [item for item in planned if is_planned_outage_active(item["status"])]
+        if not active:
+            return None
+        return {**active[-1]["status"], "intervals": intervals}, active[-1]["published_at"]
+
+    if intervals:
+        status["intervals"] = [*(status.get("intervals") or []), *intervals]
+    sources = [*([base] if base else []), *updates, *planned]
+    return status, max(sources, key=timestamp)["published_at"]
+
+
+def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optional[dict]:
+    if base is None:
+        # Without a schedule only a full cancellation is unambiguous.
+        if not updates or not is_full_cancellation(updates[-1]):
+            return None
+        return {
+            "type": "DAILY_STATUS",
+            "message": "Обмеження скасовано",
+            "date": updates[-1]["date"],
+            "confidence": 1.0,
+        }
+
+    status = {**base["status"], "base": base}
+    if not updates or status.get("type") not in ("GROUP_SCHEDULE", "DAILY_STATUS"):
+        return status
+
+    outages = {
+        group: value.get("outages") or [] for group, value in (status.get("groups") or {}).items()
+    }
+    changed_at = _published_local_datetime(updates[-1]["published_at"])
+    status.update(
+        type="GROUP_SCHEDULE",
+        groups=build_group_state(apply_schedule_updates(outages, updates)),
+        message=f"Графік змінено за повідомленням від {changed_at:%H:%M}",
+    )
+    return status
+
+
 async def _fetch_power_status():
     started = time.perf_counter()
     posts = await fetch_latest_posts(limit=20)
@@ -1200,15 +1361,27 @@ async def _fetch_power_status():
     )
     candidates: dict[str, tuple[dict, Optional[str]]] = {}
     seen_images: set[str] = set()
+    today = current_status_date()
+    # What the posts say about each day; a day's status is composed from these.
+    bases: dict[str, dict] = {}
+    updates: dict[str, list[dict]] = {}
+    planned: dict[str, list[dict]] = {}
 
-    async def record_candidate(parsed: dict, published_at: Optional[str]) -> None:
-        status_date = _valid_status_date(parsed.get("date"))
-        if status_date is None:
+    async def refresh_day(status_date: str) -> None:
+        base = bases.get(status_date)
+        stored = _stored_base(await load_dated_record(status_date))
+        if stored and (
+            base is None
+            or _should_replace_publication(base["published_at"], stored["published_at"])
+        ):
+            base = stored
+        composed = compose_day_status(
+            base, updates.get(status_date, []), planned.get(status_date, [])
+        )
+        if composed is None:
             return
-        previous = candidates.get(status_date)
-        if previous is not None and not _should_replace_publication(previous[1], published_at):
-            return
-        candidates[status_date] = (parsed, published_at)
+        parsed, published_at = composed
+        candidates[status_date] = composed
         # Persist validated dates immediately so a later OCR timeout cannot
         # discard a status already found in this refresh.
         try:
@@ -1220,27 +1393,70 @@ async def _fetch_power_status():
                 exc_info=True,
             )
 
+    def remember_base(parsed: dict, published_at: Optional[str]) -> Optional[str]:
+        status_date = _valid_status_date(parsed.get("date"))
+        if status_date is None:
+            return None
+        previous = bases.get(status_date)
+        if previous is not None and not _should_replace_publication(
+            previous["published_at"], published_at
+        ):
+            return None
+        bases[status_date] = {"status": parsed, "published_at": published_at}
+        return status_date
+
     ordered_posts = sorted(
         posts,
         key=lambda post: _published_timestamp(post.get("published_at")) or float("-inf"),
         reverse=True,
     )
-    # Text is cheap and authoritative when present; process it before images.
+    # Text is cheap, so process it before images. A captioned image is worth
+    # reading only when its caption is about the schedule.
     text_posts = [post for post in ordered_posts if post.get("text")]
-    image_posts = [post for post in ordered_posts if not post.get("text")]
+    image_posts = [
+        post
+        for post in ordered_posts
+        if post.get("image")
+        and (not post.get("text") or is_schedule_related(post["text"]))
+        and not _is_old_post(post)
+    ]
 
+    text_dates: set[str] = set()
     for post in text_posts:
-        parsed_text = parse_power_text(post.get("text", ""))
-        if parsed_text:
-            if not is_planned_outage_active(parsed_text):
-                continue
-            parsed_text = dict(parsed_text)
-            await record_candidate(parsed_text, post.get("published_at"))
+        text, published_at = post["text"], post.get("published_at")
+        parsed_text = parse_power_text(text)
+        if parsed_text and parsed_text.get("type") == "PLANNED_OUTAGE":
+            status_date = _valid_status_date(parsed_text.get("date"))
+            if status_date is not None:
+                planned.setdefault(status_date, []).append(
+                    {"status": parsed_text, "published_at": published_at}
+                )
+                if is_planned_outage_active(parsed_text):
+                    text_dates.add(status_date)
+            continue
+
+        published = _published_local_datetime(published_at)
+        update = parse_schedule_update(text, published) if published else None
+        if update:
+            if update["date"] >= today:
+                updates.setdefault(update["date"], []).append(
+                    {**update, "published_at": published_at}
+                )
+                text_dates.add(update["date"])
+            continue
+
+        if parsed_text and _has_usable_text_schedule(parsed_text):
+            status_date = remember_base(dict(parsed_text), published_at)
+            if status_date is not None:
+                text_dates.add(status_date)
+        elif is_schedule_related(text) and not post.get("image"):
+            _log_unknown_post(post)
+
+    for status_date in sorted(text_dates):
+        await refresh_day(status_date)
 
     for post in image_posts:
         try:
-            if not post.get("image"):
-                continue
             if post["image"] in seen_images:
                 continue
             seen_images.add(post["image"])
@@ -1283,10 +1499,14 @@ async def _fetch_power_status():
             parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
             if not parsed_image:
                 continue
-            if not is_group_schedule_active(parsed_image):
+            # Today's image matters even after its last slot: a later post can
+            # still extend it.
+            if parsed_image.get("date") != today and not is_group_schedule_active(parsed_image):
                 continue
 
-            await record_candidate(parsed_image, post.get("published_at"))
+            status_date = remember_base(parsed_image, post.get("published_at"))
+            if status_date is not None:
+                await refresh_day(status_date)
 
         except Exception as e:
             logger.error("OCR error: %s", e, exc_info=True)
