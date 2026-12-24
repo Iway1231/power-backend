@@ -1,7 +1,10 @@
+import asyncio
+
 import httpx
 import pytest
 
 from app.loe_api import (
+    _loe_inflight,
     available_buildings,
     clean_loe_value,
     clear_loe_cache,
@@ -14,6 +17,7 @@ from app.loe_api import (
     parse_loe_account,
     set_cached_loe_collection,
 )
+from app.redis_store import RedisStore
 
 
 def test_parse_loe_account_groups():
@@ -151,3 +155,100 @@ async def test_loe_request_raises_without_cache(monkeypatch):
 
     with pytest.raises(httpx.ConnectError):
         await fetch_loe_collection("pw_cities", {"pagination": "false"})
+
+
+class FakeLoe:
+    """Counts upstream requests and holds them until released."""
+
+    def __init__(self, monkeypatch, slots=4, error=None):
+        self.requests = []
+        self.active = 0
+        self.peak = 0
+        self.release = asyncio.Event()
+        fake = self
+
+        class Client(FailingAsyncClient):
+            async def get(self, url, params, headers):
+                fake.requests.append(params)
+                fake.active += 1
+                fake.peak = max(fake.peak, fake.active)
+                try:
+                    await fake.release.wait()
+                finally:
+                    fake.active -= 1
+                if error is not None:
+                    raise error
+                data = {"hydra:member": [{"id": params["street.id"]}]}
+                return httpx.Response(200, json=data, request=httpx.Request("GET", url))
+
+        clear_loe_cache()
+        monkeypatch.setattr("app.loe_api.httpx.AsyncClient", Client)
+        monkeypatch.setattr("app.loe_api._loe_upstream_slots", asyncio.Semaphore(slots))
+        monkeypatch.setattr("app.loe_api._redis_store", RedisStore(None))
+        monkeypatch.setattr("app.loe_api.config.SETTINGS.upstream_retry_attempts", 0)
+
+    def fetch(self, street_id):
+        return asyncio.create_task(fetch_loe_collection("pw_accounts", {"street.id": street_id}))
+
+
+async def settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_different_loe_requests_run_in_parallel_up_to_the_limit(monkeypatch):
+    loe = FakeLoe(monkeypatch, slots=3)
+    tasks = [loe.fetch(street_id) for street_id in range(8)]
+    await settle()
+    assert loe.active == 3
+
+    loe.release.set()
+    results = await asyncio.gather(*tasks)
+
+    assert [result["hydra:member"][0]["id"] for result in results] == list(range(8))
+    assert loe.peak == 3
+    assert len(loe.requests) == 8
+
+
+@pytest.mark.asyncio
+async def test_identical_loe_requests_share_one_call_but_not_the_result(monkeypatch):
+    loe = FakeLoe(monkeypatch)
+    tasks = [loe.fetch(1) for _ in range(5)]
+    await settle()
+    loe.release.set()
+    results = await asyncio.gather(*tasks)
+
+    assert len(loe.requests) == 1
+    results[0]["hydra:member"].clear()
+    assert results[1]["hydra:member"] == [{"id": 1}]
+    assert _loe_inflight == {}
+
+
+@pytest.mark.asyncio
+async def test_disconnected_client_does_not_cancel_loe_request_for_others(monkeypatch):
+    loe = FakeLoe(monkeypatch)
+    first, second = loe.fetch(1), loe.fetch(1)
+    await settle()
+    first.cancel()
+    await settle()
+    loe.release.set()
+
+    assert (await second)["hydra:member"] == [{"id": 1}]
+    assert first.cancelled()
+    assert len(loe.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_loe_request_reaches_every_waiter_and_can_be_repeated(monkeypatch):
+    loe = FakeLoe(monkeypatch, error=httpx.ConnectError("down"))
+    loe.release.set()
+    results = await asyncio.gather(loe.fetch(1), loe.fetch(1), return_exceptions=True)
+
+    assert all(isinstance(result, httpx.ConnectError) for result in results)
+    assert len(loe.requests) == 1
+    assert _loe_inflight == {}
+
+    with pytest.raises(httpx.ConnectError):
+        await loe.fetch(1)
+    assert len(loe.requests) == 2
