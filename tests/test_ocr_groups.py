@@ -23,3 +23,9 @@ def test_groups_exist():
     assert "1.1" in groups
     assert "6.2" in groups
     assert isinstance(groups["1.1"], list)
+
+
+def test_intervals_accept_both_separators_used_by_the_channel():
+    text = "з 09:30 до 13:00 з 16:30 по 20:00"
+
+    assert extract_intervals(text) == ["09:30-13:00", "16:30-20:00"]

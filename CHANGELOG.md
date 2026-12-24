@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Runtime data is written under a configurable data directory.
 - API routes now include request validation metadata and OpenAPI tags.
 - Schedule images are recognized once and in a single Tesseract process per tile set, which greatly reduces CPU load.
+- Telegram text posts now change the day's schedule (cancellations, restarts, partial limits, extensions), and emergency outages are shown next to it instead of replacing it.
 
 ## [1.0.0] - 2026-07-04
 

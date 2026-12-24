@@ -244,7 +244,7 @@ def parse_planned_outage(text: str) -> Optional[dict]:
         if "таких споживачів" in normalized_text or "такими адресами та об" in normalized_text
         else []
     )
-    group = extract_planned_group(text)
+    groups = extract_planned_groups(text)
     interval = {
         "from_time": start,
         "to_time": end,
@@ -271,8 +271,10 @@ def parse_planned_outage(text: str) -> Optional[dict]:
             interval["naftogaz"] = {"group": inferred_groups[0]}
         elif inferred_groups:
             interval["naftogaz"] = {"groups": inferred_groups}
-    if group:
-        interval["naftogaz"] = {"group": group}
+    if len(groups) == 1:
+        interval["naftogaz"] = {"group": groups[0]}
+    elif groups:
+        interval["naftogaz"] = {"groups": groups}
 
     return {
         "type": "PLANNED_OUTAGE",
@@ -296,16 +298,17 @@ def extract_planned_address(text: str) -> Optional[str]:
     return address or None
 
 
-def extract_planned_group(text: str) -> Optional[str]:
-    match = re.search(
-        r"споживачів\s+групи\s+(\d+(?:[.,]\d+)?)",
+def extract_planned_groups(text: str) -> list[str]:
+    """Collect every group in phrases like "груп 2.1 та 3.1" or "гр. 1.1"."""
+    found = []
+    number = r"[1-6][.,][12](?!\d)"
+    for match in re.finditer(
+        rf"\b(?:груп(?:и|а|ам)?|гр\.)\s*({number}(?:\s*(?:,|та|і|й)\s*{number})*)",
         text,
         re.IGNORECASE,
-    )
-    if not match:
-        return None
-
-    return match.group(1).replace(",", ".")
+    ):
+        found.extend(value.replace(",", ".") for value in re.findall(number, match.group(1)))
+    return sorted(set(found))
 
 
 def map_times_to_groups(active_ranges: list[str]) -> dict:
