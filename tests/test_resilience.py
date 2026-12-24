@@ -186,7 +186,7 @@ async def test_power_status_restores_last_status_after_upstream_failure(monkeypa
     fallback_file.write_text(
         '{"city":"Новояворівськ","operator":"Нафтогаз Тепло",'
         '"type":"GROUP_SCHEDULE","message":"saved","groups":{},'
-        f'"intervals":[],"date":"{datetime.now().date().isoformat()}","updatedAt":"{datetime.now().isoformat()}",'
+        f'"intervals":[],"date":"{api.current_status_date()}","updatedAt":"{datetime.now().isoformat()}",'
         '"confidence":1.0}',
         encoding="utf-8",
     )
@@ -239,7 +239,7 @@ async def test_power_status_ignores_expired_planned_outage_in_redis(monkeypatch,
         operator="Нафтогаз Тепло",
         type="DAILY_STATUS",
         message="current",
-        date=datetime.now().date().isoformat(),
+        date=api.current_status_date(),
         updatedAt=datetime.now().isoformat(),
         confidence=1.0,
     )
@@ -247,7 +247,7 @@ async def test_power_status_ignores_expired_planned_outage_in_redis(monkeypatch,
     monkeypatch.setattr(
         api,
         "is_planned_outage_active",
-        lambda value: value.get("date") == datetime.now().date().isoformat(),
+        lambda value: value.get("date") == api.current_status_date(),
     )
 
     assert await api.refresh_power_status_once()
@@ -262,7 +262,7 @@ def test_status_route_returns_fallback_after_refresh_timeout(monkeypatch, tmp_pa
     fallback_file.write_text(
         '{"city":"Новояворівськ","operator":"Нафтогаз Тепло",'
         '"type":"GROUP_SCHEDULE","message":"saved","groups":{},'
-        f'"intervals":[],"date":"{datetime.now().date().isoformat()}","updatedAt":"{datetime.now().isoformat()}",'
+        f'"intervals":[],"date":"{api.current_status_date()}","updatedAt":"{datetime.now().isoformat()}",'
         '"confidence":1.0}',
         encoding="utf-8",
     )
