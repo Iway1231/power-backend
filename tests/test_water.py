@@ -38,9 +38,9 @@ def test_parse_water_outage_with_restoration_time():
     assert result["date"] == "2026-06-09"
     assert result["from_time"] == "10:00"
     assert result["to_time"] == "17:00"
-    assert "вул. Зелена" in result["locations"]
-    assert "с. Когути" in result["locations"]
-    assert "с. Стені" in result["locations"]
+    assert "Зелена" in result["locations"]
+    assert "Когути" in result["locations"]
+    assert "Стені" in result["locations"]
     assert "готель «Ланцелот»" in result["locations"]
 
 
@@ -87,7 +87,7 @@ def test_parse_water_outage_for_stadnyky_repair_notice():
     assert result["date"] == "2026-10-23"
     assert result["from_time"] == "10:30"
     assert result["to_time"] == "16:00"
-    assert result["locations"] == ["с. Стадники"]
+    assert result["locations"] == ["Стадники"]
 
 
 def test_water_outage_without_date_is_not_accepted():
@@ -106,7 +106,7 @@ def test_unknown_water_location_is_preserved_without_allowlist_filtering():
         "водопостачання у с. Невідоме через ремонтні роботи."
     )
 
-    assert result["locations"] == ["с. Невідоме"]
+    assert result["locations"] == ["Невідоме"]
 
 
 def test_future_water_outage_is_planned_not_current():

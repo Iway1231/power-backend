@@ -39,3 +39,6 @@ def clean_water_notices(monkeypatch):
     from app import water
 
     monkeypatch.setattr(water, "_memory_notices", None)
+    monkeypatch.setattr(water, "_recognized", {})
+    monkeypatch.setattr(water, "_recognition_tasks", {})
+    monkeypatch.setattr(water, "_recognition_retry_at", {})
