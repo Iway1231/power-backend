@@ -2,7 +2,11 @@ import logging
 import re
 from typing import Optional
 
-from app.address_matching import extract_address_targets, extract_entity_targets
+from app.address_matching import (
+    extract_address_targets,
+    extract_entity_targets,
+    find_group_places,
+)
 from app.group_directory import infer_groups_for_address, infer_settlements_for_address
 
 logger = logging.getLogger(__name__)
@@ -244,7 +248,8 @@ def parse_planned_outage(text: str) -> Optional[dict]:
         if "таких споживачів" in normalized_text or "такими адресами та об" in normalized_text
         else []
     )
-    groups = extract_planned_groups(text)
+    partial = extract_partial_groups(text)
+    groups = [group for group in extract_planned_groups(text) if group not in partial]
     interval = {
         "from_time": start,
         "to_time": end,
@@ -276,10 +281,25 @@ def parse_planned_outage(text: str) -> Optional[dict]:
     elif groups:
         interval["naftogaz"] = {"groups": groups}
 
+    intervals = [
+        {
+            "from_time": start,
+            "to_time": end,
+            "status": "OFF",
+            "entity_scope": "ENTITIES",
+            "entities": places,
+            "naftogaz": {"group": group},
+            "partial": True,
+        }
+        for group, places in partial.items()
+    ]
+    if not intervals or "naftogaz" in interval or address_targets or entity_targets or address:
+        intervals.insert(0, interval)
+
     return {
         "type": "PLANNED_OUTAGE",
         "message": "Тимчасове припинення електропостачання",
-        "intervals": [interval],
+        "intervals": intervals,
         "date": date,
         "confidence": 1.0,
     }
@@ -309,6 +329,26 @@ def extract_planned_groups(text: str) -> list[str]:
     ):
         found.extend(value.replace(",", ".") for value in re.findall(number, match.group(1)))
     return sorted(set(found))
+
+
+def extract_partial_groups(text: str) -> dict[str, list[dict]]:
+    """Map groups that are only partly off to their places named in the post.
+
+    Example: "частково споживачів гр. 1.2 (житлові масиви «Дачі», «Гірник»)".
+    A group whose places are missing or unknown is left out, so it is treated
+    as fully off.
+    """
+    partial = {}
+    for group, places_text in re.findall(
+        r"частково\s+(?:для\s+)?(?:споживачів\s+)?(?:групи|гр\.)\s*([1-6][.,][12])(?!\d)\.?\s*\(([^)]*)\)",
+        text,
+        re.IGNORECASE,
+    ):
+        group = group.replace(",", ".")
+        places = find_group_places(places_text, group)
+        if places:
+            partial[group] = places
+    return partial
 
 
 def map_times_to_groups(active_ranges: list[str]) -> dict:

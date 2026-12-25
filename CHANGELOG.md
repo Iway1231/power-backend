@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Hours touched by the heading, hours until 24:00, and hours with a stray space are read correctly.
 - Schedule images are read the same on every CPU, and a line with hours that OCR skipped is noticed and read again.
 - `/my-status` shows an emergency outage on a day without scheduled outages and stops showing it once it is over.
+- An outage that affects a group only partly ("частково") is limited to the places named in the post.
 - A group whose hours were read only in part is marked `incomplete`, and the rest of its day is unknown instead of having power.
 
 ### Changed

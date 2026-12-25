@@ -357,10 +357,48 @@ def test_emergency_is_shown_next_to_the_schedule(channel):
     assert not later["intervals"]
 
 
-def test_emergency_names_all_groups():
-    interval = parse_power_text(EMERGENCY_POST["text"])["intervals"][0]
+def test_partly_affected_group_is_limited_to_its_named_places():
+    whole, partial = parse_power_text(EMERGENCY_POST["text"])["intervals"]
 
-    assert interval["naftogaz"] == {"groups": ["1.1", "1.2"]}
+    assert whole["naftogaz"] == {"group": "1.1"}
+    assert "entities" not in whole
+    assert partial["naftogaz"] == {"group": "1.2"}
+    # The app compares these with the address names from /naftogaz/groups.
+    assert [place["name"] for place in partial["entities"]] == [
+        "Промзона «Дирекція» колишньої «СІРКИ»",
+        "Житловий масив «Дачі»",
+        "Житловий масив «Дачі 2»",
+        "Житловий масив «Гірник»",
+    ]
+
+
+@pytest.mark.parametrize("places", ["(масиви «Дачі», «Невідомий»)", ""], ids=["unknown", "none"])
+def test_partly_affected_group_without_known_places_is_fully_off(places):
+    text = f"24.12.2026 р. з 13:00 до 14:00 буде припинено електропостачання частково споживачів гр. 1.2 {places}"
+
+    (interval,) = parse_power_text(text)["intervals"]
+
+    assert interval["naftogaz"] == {"group": "1.2"}
+    assert "entities" not in interval
+
+
+@pytest.mark.parametrize(
+    ("city", "street", "expected"),
+    [
+        ("Новояворівськ", "Житловий масив «Дачі»", "OFF"),
+        ("Новояворівськ", "Житловий масив «Гірник»", "OFF"),
+        ("Новояворівськ", "ж/м «Нафтуся»", "ON"),
+        ("Шкло", "Курортна", "ON"),
+    ],
+)
+def test_only_named_places_of_a_partly_affected_group_are_off(channel, city, street, expected):
+    status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=NO_OUTAGES)
+
+    mine = api.build_my_naftogaz_status(
+        status, "1.2", now=local(f"{DAY}T12:55"), city=city, street=street, building="1"
+    )
+
+    assert mine["status"] == expected
 
 
 def test_cancellation_and_restart_change_the_day(channel):
@@ -531,7 +569,12 @@ def test_no_outages_image_covers_the_day_after_its_post(published, expected):
 
 def test_reused_no_outages_image_gets_a_new_date(channel):
     yesterday = {**IMAGE_POST, "post_id": "a"}
-    today = {**IMAGE_POST, "post_id": "b", "published_at": f"{DAY}T19:00:00+00:00"}
+    today = {
+        **IMAGE_POST,
+        "post_id": "b",
+        "image": "https://example.test/532.jpg",
+        "published_at": f"{DAY}T19:00:00+00:00",
+    }
 
     status = channel([yesterday, today], "21:05", ocr=NO_OUTAGES)
 

@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 
 from app import config
-from app.address_matching import address_matches
+from app.address_matching import address_matches, normalize_name
 from app.config import GROUP_ORDER
 from app.group_directory import (
     infer_groups_for_address,
@@ -747,6 +747,14 @@ def match_planned_intervals(
     """Outages outside the schedule that affect this group or address."""
     matching_intervals = []
     for interval in status.get("intervals") or []:
+        if interval.get("partial") and street:
+            # Only the named places of the group are affected.
+            if any(
+                normalize_name(street) in normalize_name(entity.get("name"))
+                for entity in interval.get("entities") or []
+            ):
+                matching_intervals.append(interval)
+            continue
         naftogaz = interval.get("naftogaz") or {}
         group_match = naftogaz.get("group") == group or group in (naftogaz.get("groups") or [])
         if not group_match:
@@ -1422,7 +1430,7 @@ async def _fetch_power_status():
         time.perf_counter() - started,
     )
     candidates: dict[str, tuple[dict, Optional[str]]] = {}
-    seen_images: set[tuple] = set()
+    seen_images: set[str] = set()
     today = current_status_date()
     # What the posts say about each day; a day's status is composed from these.
     bases: dict[str, dict] = {}
@@ -1519,12 +1527,9 @@ async def _fetch_power_status():
 
     for post in image_posts:
         try:
-            # The same "tomorrow without outages" image is posted again for other
-            # days, so an image is a duplicate only within its own post.
-            image_key = (post.get("post_id"), post.get("published_at"), post["image"])
-            if image_key in seen_images:
+            if post["image"] in seen_images:
                 continue
-            seen_images.add(image_key)
+            seen_images.add(post["image"])
 
             download_started = time.perf_counter()
             image_path = await download_image(post["image"])
