@@ -88,6 +88,16 @@ For a Naftogaz group, the electricity section of `/mobile/home` has `notices`: a
 
 The same outages, except `UNKNOWN` ones, are in `intervals` of `/status` with `notice_id`, `kind`, `reason`, `end_estimated`, and `end_known`. When a post changed the hours of the schedule, `/status` has `change` with `published_at`, `reason`, and `cancelled` (`true` when all outages were called off until the end of the day).
 
+## Water
+
+```http
+GET /api/v1/water/status
+```
+
+`notices` lists every current and upcoming outage, most relevant first; it is empty when there are none. Outages in different places can overlap, so look for the user's address in the `locations` of each notice (no `locations` means the whole community). Each notice has its own `has_outage`: `true` now, `false` later, `null` when the notice does not give enough hours to tell.
+
+The fields next to `notices` repeat the first notice. App versions up to 1.0.4 read only those, so keep them.
+
 ## Error Contract
 
 All errors use this shape:

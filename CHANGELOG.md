@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A post or poster about restored power ends an accident at once.
 - The accident and restoration posters are recognized without a caption.
 - `/status` tells in `change` when and why a post changed or cancelled the schedule.
+- `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
 ### Fixed
 

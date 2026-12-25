@@ -274,6 +274,46 @@ def test_notices_with_and_without_a_start_time_can_be_compared(monkeypatch):
     assert result["type"] == "WATER_OUTAGE"
 
 
+def test_all_outages_are_listed_and_the_old_fields_repeat_the_first(monkeypatch):
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 11, 0))
+
+    def notice(place, hours, published_at, date="2026-12-25"):
+        return {
+            **_notice(date, *hours),
+            "locations": [place],
+            "published_at": published_at,
+            "since": None,
+            "open_ended": False,
+        }
+
+    result = build_water_status(
+        [
+            notice("Прилбичі", ("09:00", "12:00"), "2026-12-24T10:00:00+02:00", "2026-12-27"),
+            notice("Зелена", ("10:00", "13:00"), "2026-12-24T10:00:00+02:00"),
+            notice("Когути", ("10:00", "16:00"), "2026-12-24T18:00:00+02:00"),
+            notice("Стені", ("08:00", "10:00"), "2026-12-24T18:00:00+02:00"),
+        ]
+    )
+
+    notices = result.pop("notices")
+    assert result == notices[0]
+    assert [(item["locations"], item["has_outage"]) for item in notices] == [
+        (["Когути"], True),
+        (["Зелена"], True),
+        (["Прилбичі"], False),
+    ]
+    assert not water.INTERNAL_FIELDS & set().union(*notices)
+
+
+def test_list_of_notices_is_empty_without_outages_and_absent_from_the_mobile_section():
+    from app.api import build_water_mobile_section
+
+    status = build_water_status([])
+
+    assert status["notices"] == []
+    assert "notices" not in build_water_mobile_section(status)["source"]
+
+
 def test_water_clock_is_local_even_when_the_server_runs_in_utc(monkeypatch):
     from datetime import timezone
     from zoneinfo import ZoneInfo
