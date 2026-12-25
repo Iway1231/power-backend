@@ -189,7 +189,8 @@ http://127.0.0.1:8000/openapi.json
 | `OPERATOR` | `Нафтогаз Тепло` | Primary electricity operator name. |
 | `TIMEZONE` | `Europe/Kyiv` | IANA timezone name. |
 | `STATUS_CACHE_TTL_SECONDS` | `90` | Parsed status cache lifetime. |
-| `LOE_CACHE_TTL_SECONDS` | `300` | Lvivoblenergo lookup cache lifetime. |
+| `LOE_CACHE_TTL_SECONDS` | `300` | Lvivoblenergo cache lifetime for buildings, outage groups, and the schedule. |
+| `LOE_DIRECTORY_CACHE_TTL_SECONDS` | `86400` | Lvivoblenergo cache lifetime for city and street lists. Empty lists use the shorter lifetime above. |
 | `LOE_OTG_ID` | `73` | Lvivoblenergo community filter for Novoyavorivsk OTG. |
 | `LOE_MAX_CONCURRENT_REQUESTS` | `4` | Most requests sent to Lvivoblenergo at the same time. |
 | `REQUEST_TIMEOUT_SECONDS` | `30` | Upstream HTTP timeout. |

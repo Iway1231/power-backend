@@ -31,6 +31,7 @@ def test_loe_cache_status():
 
     assert result == {
         "ttl_seconds": 300,
+        "directory_ttl_seconds": 86400,
         "entries_count": 1,
         "expired_entries_count": 0,
         "entries": [
@@ -38,7 +39,7 @@ def test_loe_cache_status():
                 "path": "pw_cities",
                 "params": {"pagination": "false"},
                 "age_seconds": 30,
-                "expires_in_seconds": 270,
+                "expires_in_seconds": 86370,
                 "items": 2,
             }
         ],
