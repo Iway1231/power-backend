@@ -11,6 +11,7 @@ from datetime import date, datetime, time, timedelta
 from typing import List, Optional, Tuple
 
 from app.address_matching import extract_address_targets, extract_entity_targets
+from app.group_directory import list_naftogaz_addresses
 from app.parser import extract_partial_groups, extract_planned_groups, outage_intervals
 from app.schedule_updates import is_schedule_related
 
@@ -176,6 +177,15 @@ def _scope(text: str) -> dict:
     partial = extract_partial_groups(text)
     groups = [group for group in extract_planned_groups(text) if group not in partial]
     addresses = extract_address_targets(named)
+    villages = {
+        address["name"].casefold(): address["group"]
+        for address in list_naftogaz_addresses()
+        if address["type"] == "settlement"
+    }
+    for target in addresses:
+        if target.get("locality") in villages:
+            # The app saves such a street without its village, but with its group.
+            target["group"] = villages[target["locality"]]
     # A village whose streets are listed is not switched off as a whole.
     listed = {target["locality"] for target in addresses if "locality" in target}
     entities = [
@@ -434,6 +444,7 @@ def day_outages(notices: List[dict]) -> dict:
                 "kind": notice["kind"],
                 "reason": notice["reason"],
                 "end_estimated": notice["end_estimated"],
+                "end_known": notice["end_known"],
             }
             intervals = [
                 {**interval, "from_time": from_time, "to_time": to_time, **details}

@@ -127,8 +127,8 @@ def test_street_of_a_village_keeps_the_village():
     )
 
     assert event["addresses"] == [
-        {"street": "р шухевича", "buildings": [], "locality": "шкло"},
-        {"street": "новий", "buildings": [], "locality": "шкло"},
+        {"street": "р шухевича", "buildings": [], "locality": "шкло", "group": "1.2"},
+        {"street": "новий", "buildings": [], "locality": "шкло", "group": "1.2"},
     ]
     # The village itself is not switched off as a whole.
     assert event["entities"] == []

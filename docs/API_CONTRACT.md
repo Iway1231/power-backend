@@ -81,12 +81,12 @@ For a Naftogaz group, the electricity section of `/mobile/home` has `notices`: a
 }
 ```
 
-- `scope`: `GROUPS` - everyone in `groups`; `PLACES` - only the listed `addresses` (`street`, `buildings`, and `locality` when it is not Novoyavorivsk; no buildings means the whole street) and `entities`, so every group gets it and the app compares the saved address; `UNKNOWN` - the post does not say who is affected, so do not show anyone as switched off.
+- `scope`: `GROUPS` - everyone in `groups`; `PLACES` - only the listed `addresses` (`street`, `buildings`, and `locality` with its `group` when the post names a village; no buildings means the whole street) and `entities`, so every group gets it and the app compares the saved address; `UNKNOWN` - the post does not say who is affected, so do not show anyone as switched off.
 - `reason` is a phrase from the post, in Ukrainian, or `null`.
 - `end_known` `false` means that the channel gave no end: `end` is then 3 hours after the start. `end_estimated` marks any end that is not exact.
 - `restored_at` is set when the channel reports that power is back.
 
-The same outages, except `UNKNOWN` ones, are in `intervals` of `/status` with `notice_id`, `kind`, `reason`, and `end_estimated`. When a post changed the hours of the schedule, `/status` has `change` with `published_at`, `reason`, and `cancelled` (`true` when all outages were called off until the end of the day).
+The same outages, except `UNKNOWN` ones, are in `intervals` of `/status` with `notice_id`, `kind`, `reason`, `end_estimated`, and `end_known`. When a post changed the hours of the schedule, `/status` has `change` with `published_at`, `reason`, and `cancelled` (`true` when all outages were called off until the end of the day).
 
 ## Error Contract
 
