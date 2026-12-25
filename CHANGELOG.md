@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/status` tells in `change` when and why a post changed or cancelled the schedule.
 - `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
+- Documentation in Ukrainian: API reference, architecture, and setup and operation.
+
 ### Fixed
 
 - A repair notice that lists several streets or buildings no longer loses all but the first or covers a whole street, and dates like "25.09.26" or "9 грудня" and two sets of hours are read.

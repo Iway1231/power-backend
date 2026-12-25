@@ -216,7 +216,7 @@ http://127.0.0.1:8000/openapi.json
 | `LOE_DIRECTORY_CACHE_TTL_SECONDS` | `86400` | Lvivoblenergo cache lifetime for city and street lists. Empty lists use the shorter lifetime above. |
 | `LOE_OTG_ID` | `73` | Lvivoblenergo community filter for Novoyavorivsk OTG. |
 | `LOE_MAX_CONCURRENT_REQUESTS` | `4` | Most requests sent to Lvivoblenergo at the same time. |
-| `REQUEST_TIMEOUT_SECONDS` | `30` | Upstream HTTP timeout. |
+| `REQUEST_TIMEOUT_SECONDS` | `90` | Upstream HTTP timeout. |
 | `UPSTREAM_RETRY_ATTEMPTS` | `2` | Retries for transient upstream failures. |
 | `UPSTREAM_RETRY_BACKOFF_SECONDS` | `0.5` | Initial exponential backoff delay in seconds. |
 | `STATUS_REFRESH_TIMEOUT_SECONDS` | `45` | Overall deadline for refreshing the electricity status. |
@@ -229,6 +229,10 @@ http://127.0.0.1:8000/openapi.json
 | `CORS_ORIGINS` | empty | Comma-separated allowed origins. |
 | `ALLOWED_HOSTS` | `*` | Comma-separated trusted hostnames. |
 | `DATA_DIR` | `data` | Runtime data directory. |
+
+## Documentation
+
+Full documentation in Ukrainian is in [docs](docs/README.md): the [API reference](docs/API.md), the [architecture](docs/ARCHITECTURE.md), and [setup and operation](docs/OPERATIONS.md).
 
 ## Android API Contract
 
