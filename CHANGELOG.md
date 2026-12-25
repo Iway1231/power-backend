@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Docker, Docker Compose, CI, and release workflow scaffolding.
 - Water outage parser and endpoint for Novoyavorivskvodokanal Telegram posts.
 - Water notices published as pictures are recognized, including their address plates.
+- `/recognition/status` lists recent channel posts and schedule images that could not be read, for the server monitoring.
 
 ### Fixed
 

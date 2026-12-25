@@ -78,6 +78,12 @@ Health check:
 GET /api/v1/health
 ```
 
+Recent channel posts that could not be read (`checked_at` is `null` until the first refresh):
+
+```http
+GET /api/v1/recognition/status
+```
+
 Current parsed electricity status:
 
 ```http
