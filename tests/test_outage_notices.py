@@ -236,6 +236,18 @@ def test_restoration_ends_the_accident_but_not_a_repair():
     assert not notices[1]["end_estimated"]
 
 
+def test_restoration_may_name_the_groups():
+    now = at(f"{DAY}T10:20")
+    event = parse_event("Електропостачання черг 2.1 та 3.1 відновлено!", now)
+    assert event == {"type": "restored", "groups": ["2.1", "3.1"]}
+    for text in (
+        "Електропостачання черг 2.1 та 3.1 ще не відновлено",
+        "Електропостачання не відновлено",
+        "Електропостачання групи 2.1 буде відновлено о 12:00",
+    ):
+        assert (parse_event(text, now) or {}).get("type") != "restored"
+
+
 def test_repeated_post_is_one_notice():
     notices = build_notices(
         [
