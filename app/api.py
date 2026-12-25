@@ -41,6 +41,15 @@ from app.loe_schedule import fetch_loe_schedule, is_loe_schedule_current
 from app.models import PowerStatus
 from app.ocr import extract_schedule_from_image
 from app.parser import parse_power_text
+from app.recognition import (
+    IMAGE_FAILED,
+    IMAGE_INCOMPLETE,
+    IMAGE_NO_DATE,
+    IMAGE_NO_SCHEDULE,
+    TEXT,
+    RecognitionReport,
+    latest_report,
+)
 from app.redis_store import RedisStore
 from app.schedule_updates import (
     apply_schedule_updates,
@@ -359,6 +368,12 @@ def get_cache_status():
     return {
         "loe": get_loe_cache_status(),
     }
+
+
+@router.get("/recognition/status", tags=["service"])
+def get_recognition_status():
+    """Recent channel posts that the last refresh could not read."""
+    return latest_report()
 
 
 @router.get("/app/config", tags=["service"])
@@ -1510,9 +1525,27 @@ def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optiona
     return status
 
 
+def _unclear_groups(parsed: dict) -> List[str]:
+    return [
+        group
+        for group, value in (parsed.get("groups") or {}).items()
+        if value.get("status") == "UNKNOWN" or value.get("incomplete")
+    ]
+
+
 async def _fetch_power_status():
+    report = RecognitionReport()
+    try:
+        return await _read_channel(report)
+    finally:
+        # A refresh that ran out of time still tells which image it was reading.
+        report.publish()
+
+
+async def _read_channel(report: RecognitionReport):
     started = time.perf_counter()
     posts = await fetch_latest_posts(limit=20)
+    report.channel_read = bool(posts)
     logger.info(
         "Fetched %d Telegram posts in %.3fs",
         len(posts),
@@ -1612,13 +1645,17 @@ async def _fetch_power_status():
                 text_dates.add(status_date)
         elif is_schedule_related(text) and not post.get("image"):
             _log_unknown_post(post)
-            all_read = all_read and not _may_concern_today(post)
+            if _may_concern_today(post):
+                all_read = False
+                report.add(post, TEXT, text=text)
 
     for status_date in sorted(text_dates):
         await refresh_day(status_date)
 
+    image_dates: set[str] = set()
     for post in image_posts:
         image_read = False
+        problem = IMAGE_FAILED
         try:
             if post["image"] in seen_images:
                 image_read = True
@@ -1662,8 +1699,17 @@ async def _fetch_power_status():
 
             parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
             if not parsed_image:
+                problem = IMAGE_NO_SCHEDULE
                 continue
-            image_read = _valid_status_date(parsed_image.get("date")) is not None
+            problem = IMAGE_NO_DATE
+            image_date = _valid_status_date(parsed_image.get("date"))
+            image_read = image_date is not None
+            # Posts go from the newest, and only the newest image of a day counts.
+            if image_date and image_date >= today and image_date not in image_dates:
+                image_dates.add(image_date)
+                unclear = _unclear_groups(parsed_image)
+                if unclear:
+                    report.add(post, IMAGE_INCOMPLETE, groups=unclear)
             # Today's image matters even after its last slot: a later post can
             # still extend it.
             if parsed_image.get("date") != today and not is_group_schedule_active(parsed_image):
@@ -1678,6 +1724,7 @@ async def _fetch_power_status():
         finally:
             if not image_read and _may_concern_today(post):
                 all_read = False
+                report.add(post, problem)
 
     current = await load_dated_status(today)
     _remember_no_schedule(today if current is None and all_read else None)
