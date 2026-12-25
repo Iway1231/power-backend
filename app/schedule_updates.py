@@ -38,6 +38,7 @@ _GROUP = re.compile(r"(?<![\d:])([1-6])[.,]([12])(?!\d)")
 _CLAUSE_END = re.compile(r"[;!\n⚡🔴🟢🔌❗✅•]|\.(?!\d)")
 _FROM = re.compile(r"\b(?:з|із|від|о|об)\s+(\d{1,2}):(\d{2})")
 _TO = re.compile(r"\b(?:до|по)\s+(\d{1,2}):(\d{2})")
+_RANGE = re.compile(r"(?<![\d:])(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})(?![\d:])")
 _SIZE = re.compile(r"(\d+(?:[.,]\d)?)\s*черг")
 _ONE_QUEUE = re.compile(r"\b(?:одна|одну|однієї|одної)\s+черг")
 _CANCEL = re.compile(
@@ -109,11 +110,15 @@ def _parse_operations(body: str, now: int) -> List[dict]:
     pending: Optional[dict] = None
     pending_used = False
     last_named: Optional[dict] = None
+    # "Без електроенергії (відключені) будуть:" says what the next lines mean.
+    off_heading = False
 
-    for clause in _CLAUSE_END.split(body):
+    for clause in _CLAUSE_END.split(_RANGE.sub(r"з \1 до \2", body)):
         groups = [f"{a}.{b}" for a, b in _GROUP.findall(clause)]
         clause = _GROUP.sub(" ", clause)
         start, end = _minutes(_FROM.search(clause)), _minutes(_TO.search(clause))
+        if end == 0:
+            end = DAY_END
         size = _queue_size(clause)
         cancel = bool(_CANCEL.search(clause))
         on, off = bool(_ON.search(clause)), bool(_OFF.search(clause))
@@ -129,6 +134,8 @@ def _parse_operations(body: str, now: int) -> List[dict]:
             continue
 
         if not groups:
+            if clause.strip():
+                off_heading = off and not on and clause.rstrip().endswith(":")
             if begins and size is not None:
                 pending = {"start": start, "end": end, "size": size, "cancel": False}
                 pending_used = False
@@ -136,7 +143,10 @@ def _parse_operations(body: str, now: int) -> List[dict]:
                 operations.append(_operation(RESTORE, start, end, now))
             continue
 
-        if not (cancel or on or off or begins or _EXTEND.search(clause)):
+        has_verb = cancel or on or off or begins or bool(_EXTEND.search(clause))
+        if not has_verb and off_heading and start is not None and end is not None:
+            has_verb = off = True
+        if not has_verb:
             # "включаємо 4.1; 4.2": the list goes on after a separator.
             if last_named is not None:
                 last_named["groups"].extend(g for g in groups if g not in last_named["groups"])
