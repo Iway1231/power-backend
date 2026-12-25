@@ -100,7 +100,7 @@ The fields next to `notices` repeat the first notice. App versions up to 1.0.4 r
 
 ## Error Contract
 
-All errors use this shape:
+Errors use this shape. Unknown paths answer `404` with `{"detail": "Not Found"}`, and `401` and `429` have the request ID only in the `X-Request-ID` header:
 
 ```json
 {
@@ -119,7 +119,9 @@ Important codes:
 - `rate_limit_exceeded` (`429`) - retry after the `Retry-After` header;
 - `upstream_unavailable` (`503`) - retry with backoff;
 - `schedule_not_published` (`503`, only `/status`) - the source works but has no schedule for today yet, so an immediate retry does not help;
-- `city_not_found`, `street_not_found`, `building_not_found` (`404`) - selection mismatch.
+- `http_error` (`404`, only `/loe/streets` and `/loe/buildings`) - unknown city or street; the reason is inside the text of `message`.
+
+A selection mismatch in `/loe/lookup` and `/my-status` is not an HTTP error: they answer `200` with `error` set to `city_not_found`, `street_not_found`, or `building_not_found`.
 
 Android should show a cached result for temporary `429`/`503` failures, retry with exponential backoff, and display `request_id` when asking for support.
 
