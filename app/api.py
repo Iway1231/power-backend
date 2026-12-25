@@ -1695,7 +1695,7 @@ async def get_my_status(
         if lookup and not lookup.get("error"):
             try:
                 status = apply_loe_schedule(status, await fetch_loe_schedule())
-            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            except (httpx.HTTPError, asyncio.TimeoutError, ValueError) as exc:
                 logger.warning("LOE schedule unavailable: %s", exc)
         return status
 

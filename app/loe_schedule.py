@@ -2,7 +2,7 @@
 
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -11,11 +11,16 @@ from bs4 import BeautifulSoup
 
 from app import config
 from app.http_retry import get_with_retry
+from app.loe_api import _ssl_context
 
 SCHEDULE_URL = "https://poweron.loe.lviv.ua/"
+# The page itself is empty until its scripts load these two items. The list that
+# holds them (/api/menus?type=photo-grafic) also carries a 4 MB archive.
+API_ORIGIN = "https://api.loe.lviv.ua"
+SCHEDULE_ITEMS = {"today": 238, "tomorrow": 256}
 GROUP_RE = re.compile(
     r"^Група\s+(?P<group>\d+\.\d+)\.\s+"
-    r"Електроенергії\s+(?P<state>є|немає)"
+    r"Електроенергі[їя]\s+(?P<state>є|немає)"
     r"(?:\s+(?P<ranges>.*?))?\.?$",
     re.IGNORECASE,
 )
@@ -28,27 +33,54 @@ _cached_at = 0.0
 
 
 async def fetch_loe_schedule() -> dict:
-    """Fetch and parse the current schedule without performing OCR."""
+    """Return the schedule of today or, until it is published, of tomorrow."""
     global _cached_schedule, _cached_at
 
     now = time.time()
     if _cached_schedule is not None and now - _cached_at < config.LOE_CACHE_TTL_SECONDS:
         return dict(_cached_schedule)
 
+    schedules = []
     async with httpx.AsyncClient(
         timeout=config.REQUEST_TIMEOUT_SECONDS,
-        follow_redirects=True,
+        verify=_ssl_context(),
     ) as client:
-        response = await get_with_retry(
-            lambda: client.get(SCHEDULE_URL),
-            retries=config.SETTINGS.upstream_retry_attempts,
-            backoff_seconds=config.SETTINGS.upstream_retry_backoff_seconds,
-        )
+        for item_id in SCHEDULE_ITEMS.values():
+            response = await get_with_retry(
+                lambda item_id=item_id: client.get(
+                    f"{API_ORIGIN}/api/menu_items/{item_id}",
+                    headers={"Accept": "application/json"},
+                ),
+                retries=config.SETTINGS.upstream_retry_attempts,
+                backoff_seconds=config.SETTINGS.upstream_retry_backoff_seconds,
+            )
+            schedules.append(parse_loe_item(response.json()))
 
-    schedule = parse_loe_schedule(response.text)
+    schedule = select_loe_schedule(schedules)
     _cached_schedule = schedule
     _cached_at = now
     return dict(schedule)
+
+
+def parse_loe_item(item: dict) -> dict:
+    schedule = parse_loe_schedule(item.get("rawHtml") or "")
+    image_path = item.get("imageUrl")
+    if image_path:
+        schedule["image_url"] = f"{API_ORIGIN}{image_path}"
+    return schedule
+
+
+def select_loe_schedule(schedules: list[dict], now: Optional[datetime] = None) -> dict:
+    """Prefer today's schedule, whichever item holds it, then tomorrow's.
+
+    Around midnight the items may not have been switched to the new day yet.
+    """
+    today = _local_now(now).date()
+    for day in (today, today + timedelta(days=1)):
+        for schedule in schedules:
+            if schedule["date"] == day.isoformat() and schedule["groups"]:
+                return schedule
+    return parse_loe_schedule("")
 
 
 def parse_loe_schedule(html: str) -> dict:
@@ -103,6 +135,10 @@ def is_loe_schedule_current(schedule_date: Optional[str], now: Optional[datetime
     except ValueError:
         return False
 
+    return published_date == _local_now(now).date()
+
+
+def _local_now(now: Optional[datetime] = None) -> datetime:
     try:
         timezone = ZoneInfo(config.TIMEZONE)
     except ZoneInfoNotFoundError:
@@ -111,7 +147,7 @@ def is_loe_schedule_current(schedule_date: Optional[str], now: Optional[datetime
     current = now or (datetime.now(timezone) if timezone else datetime.now())
     if timezone and current.tzinfo is not None:
         current = current.astimezone(timezone)
-    return published_date == current.date()
+    return current
 
 
 def clear_loe_schedule_cache() -> None:
