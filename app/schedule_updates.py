@@ -9,7 +9,7 @@ Everything here is plain text processing, so it is cheap on a weak CPU.
 
 import re
 from datetime import date, datetime, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from app.config import GROUP_ORDER
 from app.parser import extract_date
@@ -229,6 +229,31 @@ def _slot_at(intervals: List[Interval], moment: int) -> Optional[Interval]:
 # ---------------------------------------------------------------- replay
 
 
+def still_unclear(unclear: Iterable[str], updates: List[dict], now: int = 0) -> Set[str]:
+    """Return which groups with unread hours stay unclear at ``now`` after the updates.
+
+    A post that names a group is the best source about it. A full cancellation
+    makes every group clear for as long as it lasts.
+    """
+    unread: Schedule = {group: [] for group in GROUP_ORDER}
+    unread.update({group: [(0, DAY_END)] for group in unclear})
+    unknown: Schedule = {group: list(intervals) for group, intervals in unread.items()}
+    for update in updates:
+        for operation in update["operations"]:
+            if operation["kind"] in (CANCEL_ALL, RESTORE):
+                _apply(operation, unread, unknown)
+            else:
+                for group in operation["groups"]:
+                    unknown[group] = []
+
+    moment = min(now, DAY_END - 1)
+    return {
+        group
+        for group, intervals in unknown.items()
+        if any(start <= moment < end for start, end in intervals)
+    }
+
+
 def apply_schedule_updates(
     groups: Dict[str, List[str]], updates: List[dict], now: int = 0
 ) -> Dict[str, List[str]]:
@@ -244,24 +269,15 @@ def apply_schedule_updates(
         planned[group] = _merge([item for item in parsed if item is not None])
 
     current: Schedule = {group: list(intervals) for group, intervals in planned.items()}
-    # Hours for which nobody knows whether the group has power.
-    unread: Schedule = {group: [] if group in groups else [(0, DAY_END)] for group in GROUP_ORDER}
-    unknown: Schedule = {group: list(intervals) for group, intervals in unread.items()}
     for update in updates:
         for operation in update["operations"]:
             _apply(operation, planned, current)
-            if operation["kind"] in (CANCEL_ALL, RESTORE):
-                _apply(operation, unread, unknown)
-            else:
-                # A post that names a group is the best source about it.
-                for group in operation["groups"]:
-                    unknown[group] = []
 
-    moment = min(now, DAY_END - 1)
+    unknown = still_unclear((group for group in GROUP_ORDER if group not in groups), updates, now)
     return {
         group: [_format(item) for item in current[group]]
         for group in GROUP_ORDER
-        if not any(start <= moment < end for start, end in unknown[group])
+        if group not in unknown
     }
 
 

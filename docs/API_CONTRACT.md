@@ -50,6 +50,8 @@ When the electricity source has no data, `/mobile/home` still returns `200` with
 
 In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed), `ON` (the schedule shows no outages), or `UNKNOWN` (the group could not be read from the schedule image, so its `outages` are empty). `/my-status` returns `has_outage` `null` for an `UNKNOWN` group.
 
+A group whose hours were read only in part has `incomplete` `true`: the listed outages are correct, but there may be more, so do not show the rest of the day as having power. `/my-status` then adds `incomplete` `true` while listed outages remain, and returns `UNKNOWN` after them. The mark disappears when a later channel post names the group or cancels all limits.
+
 ## Error Contract
 
 All errors use this shape:

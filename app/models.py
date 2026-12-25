@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 class GroupSchedule(BaseModel):
     status: Literal["ON", "OFF", "UNKNOWN"]
     outages: List[str] = Field(default_factory=list)
+    # Some hours could not be read, so there may be more outages than listed.
+    incomplete: bool = False
 
 
 class PowerStatus(BaseModel):
