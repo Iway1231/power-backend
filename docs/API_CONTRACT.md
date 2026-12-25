@@ -57,6 +57,37 @@ In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed),
 
 A group whose hours were read only in part has `incomplete` `true`: the listed outages are correct, but there may be more, so do not show the rest of the day as having power. `/my-status` then returns `OFF` during a listed outage and `UNKNOWN` at any other time, with `incomplete` `true` while listed outages remain. The mark disappears when a later channel post names the group or cancels all limits.
 
+### Outages outside the schedule
+
+For a Naftogaz group, the electricity section of `/mobile/home` has `notices`: accidents (`kind` `emergency`), `switching`, and `repair` works that the channel announced separately. They are there even when no schedule is published, and stay for 3 hours after their end.
+
+```json
+{
+  "id": "nya_merezhi/479",
+  "url": "https://t.me/nya_merezhi/479",
+  "published_at": "2026-12-08T08:09:03+02:00",
+  "kind": "emergency",
+  "reason": null,
+  "start": "2026-12-08T08:09:03+02:00",
+  "end": "2026-12-08T08:19:23+02:00",
+  "end_estimated": false,
+  "end_known": true,
+  "restored_at": "2026-12-08T08:19:23+02:00",
+  "scope": "GROUPS",
+  "groups": ["2.1", "3.1"],
+  "addresses": [],
+  "entities": [],
+  "except_entities": []
+}
+```
+
+- `scope`: `GROUPS` - everyone in `groups`; `PLACES` - only the listed `addresses` (`street`, `buildings`, and `locality` when it is not Novoyavorivsk; no buildings means the whole street) and `entities`, so every group gets it and the app compares the saved address; `UNKNOWN` - the post does not say who is affected, so do not show anyone as switched off.
+- `reason` is a phrase from the post, in Ukrainian, or `null`.
+- `end_known` `false` means that the channel gave no end: `end` is then 3 hours after the start. `end_estimated` marks any end that is not exact.
+- `restored_at` is set when the channel reports that power is back.
+
+The same outages, except `UNKNOWN` ones, are in `intervals` of `/status` with `notice_id`, `kind`, `reason`, and `end_estimated`. When a post changed the hours of the schedule, `/status` has `change` with `published_at`, `reason`, and `cancelled` (`true` when all outages were called off until the end of the day).
+
 ## Error Contract
 
 All errors use this shape:

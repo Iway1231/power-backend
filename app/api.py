@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -40,6 +41,15 @@ from app.loe_api import (
 from app.loe_schedule import fetch_loe_schedule, is_loe_schedule_current
 from app.models import PowerStatus
 from app.ocr import extract_schedule_from_image
+from app.outage_notices import (
+    build_notices,
+    day_outages,
+    extract_reason,
+    looks_like_outage,
+    parse_event,
+    poster_event,
+    public_notice,
+)
 from app.parser import parse_power_text
 from app.recognition import (
     IMAGE_FAILED,
@@ -94,6 +104,10 @@ IMAGE_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 _logged_unknown_posts: dict[str, None] = {}
 # The day the channel was last seen without a schedule, and when it was checked.
 _no_schedule_seen: Optional[tuple[str, float]] = None
+# Outages outside the schedule and their ends, as the channel reported them.
+_outage_events: Optional[List[dict]] = None
+# The app shows and announces the end of an accident for this long.
+FINISHED_NOTICE_SECONDS = 3 * 60 * 60
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -529,7 +543,7 @@ def _overall_confidence(conf) -> float:
 def _ocr_cache_key(image_digest: str) -> str:
     # The result depends only on the image bytes. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v8:{image_digest}"
+    return f"ocr:v9:{image_digest}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -577,6 +591,57 @@ async def recognize_image(image_path: str, cache_key: Optional[str]) -> Optional
     task.add_done_callback(_ocr_tasks.discard)
     task.add_done_callback(_consume_ocr_worker_result)
     return await asyncio.shield(task)
+
+
+def _events_file():
+    return config.DATA_DIR / "outage_events.json"
+
+
+def load_outage_events() -> List[dict]:
+    """Events survive a restart and stay when their post leaves the channel page."""
+    global _outage_events
+    if _outage_events is None:
+        try:
+            with _events_file().open("r", encoding="utf-8") as file:
+                events = json.load(file)
+            build_notices(events)
+            _outage_events = events
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            _outage_events = []
+    return _outage_events
+
+
+def save_outage_events(events: List[dict]) -> None:
+    global _outage_events
+    if events == load_outage_events():
+        return
+    _outage_events = events
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=config.DATA_DIR, prefix="events-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(events, file, ensure_ascii=False)
+        os.replace(tmp_path, _events_file())
+    except OSError:
+        logger.warning("Failed to persist outage events", exc_info=True)
+
+
+def current_notices(group: str, now: Optional[datetime] = None) -> List[dict]:
+    """Outages outside the schedule that may concern the group, oldest first.
+
+    A notice that names addresses is given to every group: the app knows the
+    address and compares it.
+    """
+    oldest_end = _current_local_datetime(now) - timedelta(seconds=FINISHED_NOTICE_SECONDS)
+    return [
+        public_notice(notice)
+        for notice in build_notices(load_outage_events())
+        if datetime.fromisoformat(notice["end"]) > oldest_end
+        and (
+            notice["scope"] in ("UNKNOWN", "PLACES")
+            or group in notice["groups"]
+            or any(entity.get("group") == group for entity in notice["entities"])
+        )
+    ]
 
 
 def _notice_date(day: object, post_date: Optional[str]) -> Optional[str]:
@@ -723,6 +788,7 @@ def build_mobile_section(
         "outages": status.get("outages") or [],
         "intervals": status.get("intervals") or [],
         "active_intervals": status.get("active_intervals") or [],
+        "notices": status.get("notices") or [],
         "source_available": source_available,
         "source": status,
     }
@@ -1264,6 +1330,7 @@ def _status_record_payload(parsed: dict, published_at: Optional[str]) -> dict:
         "intervals": parsed.get("intervals"),
         "date": parsed["date"],
         "updatedAt": datetime.now().isoformat(),
+        "change": parsed.get("change"),
         "confidence": parsed.get("confidence", 1.0),
     }
     record = {"status": status, "published_at": published_at}
@@ -1473,15 +1540,30 @@ def compose_day_status(
 
     status = _apply_updates_to_base(base, updates)
     if status is None:
-        active = [item for item in planned if is_planned_outage_active(item["status"])]
+        active = [
+            item
+            for item in planned
+            # A finished accident replaces the stored answer that still has its assumed end.
+            if is_planned_outage_active(item["status"]) or item.get("restored")
+        ]
         if not active:
             return None
+        if not intervals:
+            intervals = active[-1]["status"]["intervals"]
         return {**active[-1]["status"], "intervals": intervals}, active[-1]["published_at"]
 
     if intervals:
         status["intervals"] = [*(status.get("intervals") or []), *intervals]
     sources = [*([base] if base else []), *updates, *planned]
     return status, max(sources, key=timestamp)["published_at"]
+
+
+def _change(update: dict) -> dict:
+    return {
+        "published_at": update["published_at"],
+        "reason": update.get("reason"),
+        "cancelled": is_full_cancellation(update),
+    }
 
 
 def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optional[dict]:
@@ -1493,6 +1575,7 @@ def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optiona
             "type": "DAILY_STATUS",
             "message": "Обмеження скасовано",
             "date": updates[-1]["date"],
+            "change": _change(updates[-1]),
             "confidence": 1.0,
         }
 
@@ -1521,8 +1604,32 @@ def _apply_updates_to_base(base: Optional[dict], updates: List[dict]) -> Optiona
             still_unclear(incomplete, updates, minutes),
         ),
         message=f"Графік змінено за повідомленням від {changed_at:%H:%M}",
+        change=_change(updates[-1]),
     )
     return status
+
+
+def _post_number(post_id: object) -> int:
+    match = re.search(r"\d+$", str(post_id))
+    return int(match.group()) if match else 0
+
+
+def _remembered_events(posts: List[dict]) -> dict:
+    """Known events that cannot be read from this page: older posts and pictures."""
+    oldest = min((_post_number(post.get("post_id")) for post in posts), default=0)
+    pictures = {str(post.get("post_id")) for post in posts if not post.get("text")}
+    recent = _current_local_datetime() - timedelta(days=1)
+
+    def last_moment(event: dict) -> datetime:
+        times = [event["published_at"], *(end for _start, end in event.get("slots", []))]
+        return max(map(datetime.fromisoformat, times))
+
+    return {
+        event["post_id"]: event
+        for event in load_outage_events()
+        if (event["post_id"] in pictures or _post_number(event["post_id"]) < oldest)
+        and last_moment(event) > recent
+    }
 
 
 def _unclear_groups(parsed: dict) -> List[str]:
@@ -1560,6 +1667,15 @@ async def _read_channel(report: RecognitionReport):
     planned: dict[str, list[dict]] = {}
     # A recent post that was not understood may be today's schedule.
     all_read = bool(posts)
+    events = _remembered_events(posts)
+
+    def remember_event(post: dict, event: dict) -> None:
+        events[str(post.get("post_id"))] = {
+            **event,
+            "post_id": str(post.get("post_id")),
+            "url": f"https://t.me/{post.get('post_id')}",
+            "published_at": _published_local_datetime(post["published_at"]).isoformat(),
+        }
 
     async def refresh_day(status_date: str) -> None:
         base = bases.get(status_date)
@@ -1618,26 +1734,28 @@ async def _read_channel(report: RecognitionReport):
     text_dates: set[str] = set()
     for post in text_posts:
         text, published_at = post["text"], post.get("published_at")
-        parsed_text = parse_power_text(text)
-        if parsed_text and parsed_text.get("type") == "PLANNED_OUTAGE":
-            status_date = _valid_status_date(parsed_text.get("date"))
-            if status_date is not None:
-                planned.setdefault(status_date, []).append(
-                    {"status": parsed_text, "published_at": published_at}
-                )
-                if is_planned_outage_active(parsed_text):
-                    text_dates.add(status_date)
+        published = _published_local_datetime(published_at)
+        # Addresses are listed one per line, so this needs the text with line breaks.
+        event = parse_event(post.get("lines") or text, published) if published else None
+        if event:
+            remember_event(post, event)
             continue
 
-        published = _published_local_datetime(published_at)
+        parsed_text = parse_power_text(text)
         update = parse_schedule_update(text, published) if published else None
         if update:
             if update["date"] >= today:
                 updates.setdefault(update["date"], []).append(
-                    {**update, "published_at": published_at}
+                    {
+                        **update,
+                        "published_at": published_at,
+                        "reason": extract_reason(post.get("lines") or text),
+                    }
                 )
                 text_dates.add(update["date"])
             continue
+        if parsed_text and parsed_text.get("type") == "PLANNED_OUTAGE":
+            parsed_text = None
 
         if parsed_text and _has_usable_text_schedule(parsed_text):
             status_date = remember_base(dict(parsed_text), published_at)
@@ -1648,7 +1766,17 @@ async def _read_channel(report: RecognitionReport):
             if _may_concern_today(post):
                 all_read = False
                 report.add(post, TEXT, text=text)
+        elif looks_like_outage(text) and _may_concern_today(post):
+            report.add(post, TEXT, text=text)
 
+    def plan_outages() -> set[str]:
+        """Work out separate outages again and return the days they are on."""
+        save_outage_events(list(events.values()))
+        planned.clear()
+        planned.update(day_outages(build_notices(list(events.values()))))
+        return {status_date for status_date in planned if status_date >= today}
+
+    text_dates |= plan_outages()
     for status_date in sorted(text_dates):
         await refresh_day(status_date)
 
@@ -1695,6 +1823,16 @@ async def _read_channel(report: RecognitionReport):
                 _remove_ocr_image(image_path)
 
             if not ocr:
+                continue
+
+            if ocr.get("type") == "POSTER":
+                image_read = True
+                published = _published_local_datetime(post.get("published_at"))
+                event = poster_event(ocr.get("poster"), published) if published else None
+                if event and str(post.get("post_id")) not in events:
+                    remember_event(post, event)
+                    for status_date in sorted(plan_outages()):
+                        await refresh_day(status_date)
                 continue
 
             parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
@@ -1828,6 +1966,9 @@ async def get_mobile_home(
         # Missing electricity data must not hide the rest of the screen.
         logger.warning("Electricity status unavailable for the home screen: %s", exc)
         electricity = build_electricity_unavailable(operator, group)
+    if electricity.get("operator") == "naftogaz" and group in GROUP_ORDER:
+        # Even without a schedule: an accident can happen on any day.
+        electricity["notices"] = current_notices(group)
     water = await get_water_status() if include_water else None
     return build_mobile_home_response(electricity, water)
 

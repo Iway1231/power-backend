@@ -38,6 +38,13 @@ def clean_ocr_cache():
 
 
 @pytest.fixture(autouse=True)
+def clean_outage_events(monkeypatch):
+    from app import api
+
+    monkeypatch.setattr(api, "_outage_events", [])
+
+
+@pytest.fixture(autouse=True)
 def clean_water_notices(monkeypatch):
     from app import water
 

@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -72,6 +73,9 @@ ROWS = [
 
 Box = Tuple[int, int, int, int]
 
+POSTERS_DIR = Path(__file__).resolve().parent / "posters"
+POSTER_MAX_DIFFERENCE = 8
+
 # The page is white and the cards are darker. Shadows need a stricter limit.
 CARD_BRIGHTNESS_LIMITS = (243, 235)
 
@@ -117,6 +121,24 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
         logger.warning("Expected %d schedule cards, found %d", len(GROUP_ORDER), len(cards))
         return {"groups": {}, "date": None, "confidence": {"date": 0.0, "groups": 0.0}}
 
+    if not cards:
+        # Without cards it is usually a poster or a notice. One reading of the page
+        # tells which, and then the tiles need not be read at all.
+        poster = match_poster(img)
+        page_text = "" if poster else read_page(img)
+        poster = poster or find_poster(page_text)
+        if poster:
+            return {
+                "groups": {},
+                "date": None,
+                "confidence": {"date": 0.0, "groups": 0.0},
+                "type": "POSTER",
+                "poster": poster,
+            }
+        notice_day = find_no_outages(page_text)
+        if notice_day:
+            return _no_outages_result(notice_day)
+
     tiles = split_tiles(img, cards)
     # Equal parts may contain lines of a neighbouring card, so do not count there.
     lines = [count_hour_lines(tile) if cards else 0 for tile in tiles]
@@ -145,15 +167,10 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     # Reading the full page is the most expensive single step, so skip it when
     # the tiles already show a schedule.
     groups_with_outages = sum(1 for intervals in groups.values() if intervals)
-    notice_day = detect_no_outages(img) if groups_with_outages < MIN_GROUPS_FOR_SCHEDULE else None
-    if notice_day:
-        return {
-            "groups": {},
-            "date": None,
-            "confidence": {"date": 0.0, "groups": 0.9},
-            "type": "NO_OUTAGES",
-            "day": notice_day,
-        }
+    if cards and groups_with_outages < MIN_GROUPS_FOR_SCHEDULE:
+        notice_day = detect_no_outages(img)
+        if notice_day:
+            return _no_outages_result(notice_day)
 
     date = extract_date_strict(img)
     groups = restore_rows(groups)
@@ -177,22 +194,81 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     }
 
 
-def detect_no_outages(img: np.ndarray) -> Optional[str]:
-    """Return which day a "no outages" notice is about, or None for other images.
+def _no_outages_result(day: str) -> dict:
+    return {
+        "groups": {},
+        "date": None,
+        "confidence": {"date": 0.0, "groups": 0.9},
+        "type": "NO_OUTAGES",
+        "day": day,
+    }
 
-    The notice has no date, only "today" or "tomorrow".
-    """
+
+def read_page(img: np.ndarray) -> str:
+    """Read the whole picture as one lowercase line."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    # Telegram pictures are 800 px. Letters of a larger one are big enough already.
+    scale = min(2.0, 1600 / max(gray.shape))
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     text = pytesseract.image_to_string(
         gray, lang="ukr+eng", config="--psm 6", timeout=TESSERACT_TIMEOUT_SECONDS
     ).lower()
-    normalized = re.sub(r"\s+", " ", text)
-    if "без стабілізаційних" not in normalized or "відключень" not in normalized:
+    return re.sub(r"\s+", " ", text)
+
+
+def detect_no_outages(img: np.ndarray) -> Optional[str]:
+    """Return which day a "no outages" notice is about, or None for other images."""
+    return find_no_outages(read_page(img))
+
+
+def find_no_outages(page_text: str) -> Optional[str]:
+    """The notice has no date, only "today" or "tomorrow"."""
+    if "без стабілізаційних" not in page_text or "відключень" not in page_text:
         return None
-    if "завтра" in normalized:
+    if "завтра" in page_text:
         return "tomorrow"
-    return "today" if "сьогодні" in normalized else "unknown"
+    return "today" if "сьогодні" in page_text else "unknown"
+
+
+def match_poster(img: np.ndarray) -> Optional[str]:
+    """Recognize the channel's usual posters by their look.
+
+    Tesseract 5.5 on the server loses their main words, and a comparison costs
+    almost nothing. Copies of one poster differ by less than 1, any other
+    picture of the channel by more than 25.
+    """
+    look = _poster_look(img)
+    for kind, reference in _posters():
+        if np.abs(look - reference).mean() < POSTER_MAX_DIFFERENCE:
+            return kind
+    return None
+
+
+def _poster_look(img: np.ndarray) -> np.ndarray:
+    return cv2.resize(img, (16, 16), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+
+@lru_cache(maxsize=1)
+def _posters() -> List[Tuple[str, np.ndarray]]:
+    """Posters scaled down to 16x16, named by what they say."""
+    return [
+        (path.stem.split("-")[0].upper(), cv2.imread(str(path)).astype(np.int16))
+        for path in sorted(POSTERS_DIR.glob("*.png"))
+    ]
+
+
+def find_poster(page_text: str) -> Optional[str]:
+    """Recognize a poster of a new design by its words.
+
+    White words are often lost, so the dark ones decide.
+    """
+    if "електропостач" in page_text and "відновлен" in page_text:
+        return "RESTORED"
+    if "аварійн" in page_text and re.search(r"електро(?:енерг|постач)", page_text):
+        return "EMERGENCY"
+    if "припинення" in page_text and "електропостач" in page_text:
+        return "INTERRUPTION"
+    return None
 
 
 # ======================================================

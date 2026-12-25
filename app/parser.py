@@ -7,6 +7,7 @@ from app.address_matching import (
     extract_entity_targets,
     find_group_places,
 )
+from app.config import GROUP_ORDER
 from app.group_directory import infer_groups_for_address, infer_settlements_for_address
 
 logger = logging.getLogger(__name__)
@@ -241,6 +242,18 @@ def parse_planned_outage(text: str) -> Optional[dict]:
     if not start or not end:
         return None
 
+    return {
+        "type": "PLANNED_OUTAGE",
+        "message": "Тимчасове припинення електропостачання",
+        "intervals": outage_intervals(text, start, end),
+        "date": date,
+        "confidence": 1.0,
+    }
+
+
+def outage_intervals(text: str, start: str, end: str) -> list[dict]:
+    """Describe who has no power between two times of a day, as the post names them."""
+    normalized_text = text.lower()
     address = extract_planned_address(text)
     address_targets = extract_address_targets(text)
     entity_targets = (
@@ -295,14 +308,7 @@ def parse_planned_outage(text: str) -> Optional[dict]:
     ]
     if not intervals or "naftogaz" in interval or address_targets or entity_targets or address:
         intervals.insert(0, interval)
-
-    return {
-        "type": "PLANNED_OUTAGE",
-        "message": "Тимчасове припинення електропостачання",
-        "intervals": intervals,
-        "date": date,
-        "confidence": 1.0,
-    }
+    return intervals
 
 
 def extract_planned_address(text: str) -> Optional[str]:
@@ -319,15 +325,23 @@ def extract_planned_address(text: str) -> Optional[str]:
 
 
 def extract_planned_groups(text: str) -> list[str]:
-    """Collect every group in phrases like "груп 2.1 та 3.1" or "гр. 1.1"."""
+    """Collect every group in phrases like "груп 2.1 та 3.1" or "гр. 1.1".
+
+    "Усіх груп, окрім груп 1.1 та 1.2" means all the others.
+    """
     found = []
     number = r"[1-6][.,][12](?!\d)"
     for match in re.finditer(
-        rf"\b(?:груп(?:и|а|ам)?|гр\.)\s*({number}(?:\s*(?:,|та|і|й)\s*{number})*)",
+        rf"\b(?:груп(?:и|а|у|ам)?|черг(?:и|а|у|ам)?|гр\.)(?:\s+відключення)?\s*:?\s*({number}(?:\s*(?:,|та|і|й)\s*{number})*)",
         text,
         re.IGNORECASE,
     ):
         found.extend(value.replace(",", ".") for value in re.findall(number, match.group(1)))
+    if re.search(
+        r"\b(?:всі|всіх|усі|усіх)\s+груп|повне\s+знеструмлення|всього\s+міста", text.lower()
+    ):
+        excluded = found if re.search(r"\b(?:окрім|крім|за винятком)\s+груп", text.lower()) else []
+        return [group for group in GROUP_ORDER if group not in excluded]
     return sorted(set(found))
 
 
