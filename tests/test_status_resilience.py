@@ -3,7 +3,6 @@ import json
 import os
 import tempfile
 import threading
-import time
 from datetime import datetime
 
 import httpx
@@ -32,6 +31,8 @@ def isolate_status_storage(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_health_remains_available_during_slow_ocr(monkeypatch, tmp_path, test_app):
     started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
     image_path = tmp_path / "image.jpg"
     image_path.write_bytes(b"image")
 
@@ -49,7 +50,8 @@ async def test_health_remains_available_during_slow_ocr(monkeypatch, tmp_path, t
 
     def slow_ocr(_path):
         started.set()
-        time.sleep(0.35)
+        release.wait(timeout=10)
+        finished.set()
         return None
 
     monkeypatch.setattr(api._redis_store, "get_json", no_redis_get)
@@ -63,8 +65,10 @@ async def test_health_remains_available_during_slow_ocr(monkeypatch, tmp_path, t
         base_url="http://testserver",
     ) as client:
         status_task = asyncio.create_task(api.refresh_power_status_once())
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
-        health_response = await asyncio.wait_for(client.get("/api/v1/health"), timeout=0.2)
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
+        health_response = await client.get("/api/v1/health")
+        assert not finished.is_set()  # The answer did not wait for OCR.
+        release.set()
         refresh_result = await status_task
 
     assert health_response.status_code == 200

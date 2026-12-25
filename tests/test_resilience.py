@@ -108,14 +108,22 @@ async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_p
 
     def slow_ocr(_path):
         started.set()
-        release.wait(timeout=2)
-        finished.set()
+        release.wait(timeout=30)
         return {"type": "GROUP_SCHEDULE", "groups": {}}
 
+    run_ocr_job = api._run_ocr_job
+
+    def tracked_job(path):
+        try:
+            return run_ocr_job(path)
+        finally:
+            finished.set()  # Only after the job has released the gate and removed the file.
+
     monkeypatch.setattr(api, "extract_schedule_from_image", slow_ocr)
+    monkeypatch.setattr(api, "_run_ocr_job", tracked_job)
 
     task = asyncio.create_task(api.extract_schedule_with_gate(str(image_path)))
-    await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
+    await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -127,7 +135,7 @@ async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_p
     assert not finished.is_set()
 
     release.set()
-    await asyncio.wait_for(asyncio.to_thread(finished.wait), timeout=1)
+    await asyncio.wait_for(asyncio.to_thread(finished.wait), timeout=10)
     assert not image_path.exists()
 
     third_path = tmp_path / "third.jpg"

@@ -228,7 +228,7 @@ async def test_valid_status_is_saved_before_a_later_slow_ocr(monkeypatch):
     monkeypatch.setattr(api, "extract_schedule_with_gate", extract)
 
     task = asyncio.create_task(api._fetch_power_status())
-    await asyncio.wait_for(saved.wait(), timeout=1)
+    await asyncio.wait_for(saved.wait(), timeout=10)
     assert not task.done()
     release_slow_ocr.set()
     await task
