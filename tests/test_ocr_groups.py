@@ -1,4 +1,4 @@
-from app.ocr import extract_intervals, extract_schedule_from_image
+from app.ocr import extract_intervals
 
 
 def test_extract_intervals_accepts_four_hour_schedule_ranges():
@@ -15,8 +15,8 @@ def test_extract_intervals_accepts_four_hour_schedule_ranges():
     ]
 
 
-def test_groups_exist():
-    result = extract_schedule_from_image("tests/images/2025-12-25.jpg")
+def test_groups_exist(december_schedule):
+    result = december_schedule
 
     groups = result["groups"]
 

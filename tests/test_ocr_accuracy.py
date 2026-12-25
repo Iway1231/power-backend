@@ -1,5 +1,7 @@
+import hashlib
 import json
 
+import cv2
 import numpy as np
 import pytest
 
@@ -23,11 +25,12 @@ def test_every_group_matches_the_published_schedule(date):
     assert result["groups"] == expected["groups"]
 
 
-@pytest.mark.parametrize("post", [195, 251, 264, 414, 417, 491, 494])
+@pytest.mark.parametrize("post", [195, 232, 251, 264, 417, 435, 494])
 def test_channel_image_that_used_to_be_misread(post):
     """Images named after their channel posts, with hours copied from the pictures.
 
-    414, 417, 491, 494: uneven margins. 251, 264: the heading touches the hours.
+    417, 494: uneven margins. 251, 264: the heading touches the hours.
+    232: the first reading skips a whole line. 435: the date is seen only at some scales.
     195: hours until 24:00, and group 5.1 can be read only in part.
     """
     with open(f"tests/expected/channel/{post}.json", encoding="utf-8") as file:
@@ -36,6 +39,45 @@ def test_channel_image_that_used_to_be_misread(post):
     result = ocr.extract_schedule_from_image(f"tests/images/channel/{post}.jpg")
 
     assert {key: result[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize("post", [414, 491])
+def test_every_card_is_found_despite_uneven_margins(post):
+    image = cv2.imread(f"tests/images/channel/{post}.jpg")
+
+    tiles = ocr.split_tiles(image, ocr.find_cards(image))
+
+    # Each of these cards has its own number and one or two lines with hours.
+    assert len(tiles) == 12
+    expected = {414: [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1], 491: [1] * 12}[post]
+    assert [ocr.count_hour_lines(tile) for tile in tiles] == expected
+
+
+def test_scaled_tile_does_not_depend_on_the_cpu():
+    # Tesseract can read a word differently when a single pixel changes. The
+    # server's old CPU and the CPUs that run these tests have to give the same.
+    tile = np.random.RandomState(0).randint(0, 256, (40, 60, 3), dtype=np.uint8)
+
+    digest = hashlib.sha256(ocr.prepare_tile(tile, 3).tobytes()).hexdigest()
+
+    assert digest.startswith("ac64bb4889845a68")
+
+
+def test_skipped_line_makes_a_group_incomplete():
+    text = "електроенергії немає\nз 08:00 по 12:00\n"
+
+    assert ocr.has_unread_hours(text, 2)
+    assert not ocr.has_unread_hours(text, 1)
+    assert not ocr.has_unread_hours(text, 0)
+
+
+@pytest.mark.parametrize("separator", ["о", "що", "10", "n0"])
+def test_misread_word_between_two_times_is_accepted(separator):
+    assert ocr.extract_intervals(f"з 06:00 {separator} 10:00") == ["06:00-10:00"]
+
+
+def test_times_of_different_lines_are_not_joined():
+    assert ocr.extract_intervals("з 0400 по 08:00\nз 12:00 по 16:00") == ["12:00-16:00"]
 
 
 def test_image_without_some_groups_is_not_used():

@@ -154,7 +154,8 @@ def test_full_page_is_read_only_without_a_clear_schedule(monkeypatch, found, ful
 
 
 def test_no_outages_notice_with_a_time_range_is_not_a_schedule(monkeypatch):
-    monkeypatch.setattr(ocr, "ocr_tiles", lambda tiles: ["08:00 по 12:00"] + [""] * 11)
+    texts = ["08:00 по 12:00"] + [""] * 11
+    monkeypatch.setattr(ocr, "ocr_tiles", lambda tiles, scale=2: texts[: len(tiles)])
     monkeypatch.setattr(ocr, "detect_no_outages", lambda img: True)
 
     result = ocr.extract_schedule_from_image("tests/images/2026-01-18.jpg")

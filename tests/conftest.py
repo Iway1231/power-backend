@@ -45,3 +45,11 @@ def clean_water_notices(monkeypatch):
     monkeypatch.setattr(water, "_recognized", {})
     monkeypatch.setattr(water, "_recognition_tasks", {})
     monkeypatch.setattr(water, "_recognition_retry_at", {})
+
+
+@pytest.fixture(scope="session")
+def december_schedule():
+    """The recognized schedule of 2025-12-25. OCR is slow on the server, so do it once."""
+    from app.ocr import extract_schedule_from_image
+
+    return extract_schedule_from_image("tests/images/2025-12-25.jpg")

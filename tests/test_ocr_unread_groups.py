@@ -30,8 +30,8 @@ def read_with(monkeypatch, texts):
     return ocr.extract_schedule_from_image(IMAGE)["groups"]
 
 
-def test_real_image_separates_empty_groups_from_groups_with_outages():
-    groups = ocr.extract_schedule_from_image(IMAGE)["groups"]
+def test_real_image_separates_empty_groups_from_groups_with_outages(december_schedule):
+    groups = december_schedule["groups"]
 
     assert list(groups) == GROUP_ORDER
     assert [group for group, hours in groups.items() if not hours] == WITHOUT_OUTAGES

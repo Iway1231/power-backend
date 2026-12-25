@@ -3,6 +3,7 @@
 import asyncio
 import shutil
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,14 @@ UPA = "50-річчя УПА, буд. "
 SHEPTYTSKOHO = "А. Шептицького, буд. "
 
 
+@lru_cache(maxsize=None)
+def _read(post_id):
+    """Recognize every picture once: OCR takes many seconds on the server's CPU."""
+    return read_water_notice(str(IMAGES / f"{post_id}.jpg"))
+
+
 def _parse(post_id, published_at):
-    notice = read_water_notice(str(IMAGES / f"{post_id}.jpg"))
+    notice = _read(str(post_id))
     return water.parse_water_outage(notice["text"], published_at, notice["addresses"], True)
 
 
@@ -97,7 +104,7 @@ def channel(monkeypatch, tmp_path):
 
     def read(path):
         state["reads"].append(Path(path).stem)
-        return read_water_notice(path)
+        return _read(Path(path).stem)
 
     monkeypatch.setattr(water, "fetch_water_posts", fetch)
     monkeypatch.setattr(water, "download_image", download)

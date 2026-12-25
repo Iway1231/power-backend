@@ -31,6 +31,15 @@ REREAD_SCALES = (3, 4)
 HOURS_BRIGHTNESS = (20, 170)
 HOURS_SCALE = 3
 
+# For counting the lines with hours on a card. Black hours stand under a grey
+# heading. In the other layout the heading and the hours are equally dark, and
+# both are to the right of the group number.
+BLACK_LIMIT = 100
+DARK_LIMIT = 150
+GROUP_NUMBER_WIDTH = 0.18
+LINE_MIN_PIXELS = 8
+LINE_HEIGHT = (0.04, 0.15)  # Of the card height. The square with the number is higher.
+
 # Tiles of groups without outages say "Електроенергія є" on a light blue card.
 POWER_ON_RE = re.compile(r"нергія\s+[єеe]\b")
 POWER_ON_COLOR = ((90, 15, 215), (112, 110, 255))
@@ -39,6 +48,10 @@ POWER_ON_MIN_SHARE = 0.4
 
 # Extra OpenMP threads cost much more CPU time than they save on small images.
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+# OpenCV rounds scaled pixels differently on CPUs with and without SSE4.1/AVX.
+# One changed pixel level can turn "по" into "о", so use the same code everywhere.
+cv2.setUseOptimized(False)
 
 _LOCAL_TESSERACT = Path(__file__).resolve().parent.parent / "tesseract.exe"
 if _LOCAL_TESSERACT.exists():
@@ -76,9 +89,14 @@ TIME_SEPARATORS = [
     "\u2013",
     "\u2014",
 ]
+# "по" that was read as another short word or as "10", standing apart from the times
+# on the same line.
+GARBLED_SEPARATOR = r" (?:[^\W_]?[^\W\d_][^\W_]?|10) "
 TIME_RE = re.compile(
     r"(\d{1,2})[:.,] ?(\d{2})\s*(?:"
     + "|".join(re.escape(separator) for separator in TIME_SEPARATORS)
+    + "|"
+    + GARBLED_SEPARATOR
     + r")\s*(\d{1,2})[:.,] ?(\d{2})"
 )
 
@@ -100,8 +118,10 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
         return {"groups": {}, "date": None, "confidence": {"date": 0.0, "groups": 0.0}}
 
     tiles = split_tiles(img, cards)
-    texts = reread_doubtful_tiles(tiles, ocr_tiles(tiles))
-    texts = reread_suspicious_hours(tiles, texts)
+    # Equal parts may contain lines of a neighbouring card, so do not count there.
+    lines = [count_hour_lines(tile) if cards else 0 for tile in tiles]
+    texts = reread_doubtful_tiles(tiles, ocr_tiles(tiles), lines)
+    texts = reread_suspicious_hours(tiles, texts, lines)
 
     # The color alone means nothing on an image that is not a schedule.
     is_schedule = any(extract_intervals(text) or POWER_ON_RE.search(text) for text in texts)
@@ -111,12 +131,12 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     groups: Dict[str, List[str]] = {}
     # Groups with some hours read and at least one line that stayed garbled.
     incomplete: List[str] = []
-    for group, tile, text in zip(GROUP_ORDER, tiles, texts, strict=True):
+    for group, tile, text, line_count in zip(GROUP_ORDER, tiles, texts, lines, strict=True):
         intervals = extract_intervals(text)
 
         if intervals or (is_schedule and shows_power_on(tile, text)):
             groups[group] = intervals
-        if intervals and is_doubtful_text(text):
+        if intervals and has_unread_hours(text, line_count):
             incomplete.append(group)
 
         logger.debug("[OCR] %s: %s", group, intervals)
@@ -183,6 +203,7 @@ def detect_no_outages(img: np.ndarray) -> Optional[str]:
 def extract_date_strict(img: np.ndarray) -> Optional[str]:
     h, w, _ = img.shape
     candidates = []
+    crops = []
 
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, (5, 60, 80), (35, 255, 255))
@@ -191,9 +212,8 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
         x, y, cw, ch = cv2.boundingRect(contour)
         if 40 < cw < 180 and 10 < ch < 60 and y < h * 0.25:
             crop = img[max(0, y - 3) : min(h, y + ch + 3), max(0, x - 3) : min(w, x + cw + 3)]
-            gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            gray_crop = cv2.resize(gray_crop, None, fx=6, fy=6, interpolation=cv2.INTER_CUBIC)
-            candidates.append((gray_crop, "--psm 7 -c tessedit_char_whitelist=0123456789."))
+            crops.append(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))
+    candidates.extend(_scaled_date_crops(crops, 6))
 
     roi = img[int(h * 0.05) : int(h * 0.17), int(w * 0.35) : int(w * 0.65)]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
@@ -205,6 +225,8 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
     wide_gray = cv2.cvtColor(wide_roi, cv2.COLOR_BGR2GRAY)
     wide_gray = cv2.resize(wide_gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
     candidates.append((wide_gray, "--psm 6"))
+    # At any one scale Tesseract sees no text at all in some clear dates.
+    candidates.extend(_scaled_date_crops(crops, 4) + _scaled_date_crops(crops, 3))
 
     for candidate, config in candidates:
         raw = pytesseract.image_to_string(
@@ -219,6 +241,16 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
             return f"{y:04d}-{m:02d}-{d:02d}"
 
     return None
+
+
+def _scaled_date_crops(crops: List[np.ndarray], scale: int) -> List[Tuple[np.ndarray, str]]:
+    return [
+        (
+            cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC),
+            "--psm 7 -c tessedit_char_whitelist=0123456789.",
+        )
+        for crop in crops
+    ]
 
 
 # ======================================================
@@ -280,6 +312,31 @@ def is_doubtful_text(text: str) -> bool:
     return False
 
 
+def count_hour_lines(tile: np.ndarray) -> int:
+    """Count printed lines with hours, to notice a line that OCR skipped completely."""
+    brightness = tile.max(axis=2)
+    lines = _count_text_lines(brightness < BLACK_LIMIT)
+    if lines:
+        return lines
+    text_part = brightness[:, int(GROUP_NUMBER_WIDTH * tile.shape[1]) :]
+    return max(0, _count_text_lines(text_part < DARK_LIMIT) - 1)  # Without the heading.
+
+
+def _count_text_lines(ink: np.ndarray) -> int:
+    rows = (ink.sum(axis=1) >= LINE_MIN_PIXELS).astype(np.int8)
+    edges = np.flatnonzero(np.diff(rows, prepend=0, append=0))
+    heights = (edges[1::2] - edges[::2]) / len(ink)
+    return int(np.count_nonzero((heights >= LINE_HEIGHT[0]) & (heights <= LINE_HEIGHT[1])))
+
+
+def has_unread_hours(text: str, line_count: int) -> bool:
+    """Return whether some of the printed hours are garbled or missing in the text."""
+    if is_doubtful_text(text):
+        return True
+    intervals = extract_intervals(text)
+    return bool(intervals) and len(intervals) < line_count
+
+
 def shows_power_on(tile: np.ndarray, text: str) -> bool:
     """Return whether a tile clearly says that its group has no outages."""
     if extract_intervals(text) or is_doubtful_text(text):
@@ -295,12 +352,16 @@ def has_usual_minutes(interval: str) -> bool:
     return all(time == "23:59" or int(time.split(":")[1]) % 5 == 0 for time in interval.split("-"))
 
 
-def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str]:
+def reread_doubtful_tiles(
+    tiles: List[np.ndarray], texts: List[str], lines: Optional[List[int]] = None
+) -> List[str]:
     """Read only the garbled or unreadable tiles again, at larger scales.
 
     A new reading is used only when it is clean and keeps every interval that
-    was already read reliably. Otherwise the first reading stays.
+    was already read reliably. Otherwise the first reading stays. ``lines`` are
+    the results of ``count_hour_lines``, or 0 where the number is not known.
     """
+    lines = lines or [0] * len(tiles)
     if not any(extract_intervals(text) for text in texts):
         return texts  # Not a schedule, so there is nothing to repair.
 
@@ -313,7 +374,9 @@ def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str
         # Mostly unreadable, so a large and slow second pass is not worth it.
         unread = set()
     doubtful = [
-        index for index, text in enumerate(texts) if index in unread or is_doubtful_text(text)
+        index
+        for index, text in enumerate(texts)
+        if index in unread or has_unread_hours(text, lines[index])
     ]
     for scale in REREAD_SCALES:
         if not doubtful:
@@ -324,7 +387,8 @@ def reread_doubtful_tiles(tiles: List[np.ndarray], texts: List[str]) -> List[str
             reliable = {i for i in extract_intervals(texts[index]) if has_usual_minutes(i)}
             intervals = set(extract_intervals(new_text))
             says_something = intervals or POWER_ON_RE.search(new_text)
-            if says_something and not is_doubtful_text(new_text) and reliable <= intervals:
+            is_clean = not has_unread_hours(new_text, lines[index])
+            if says_something and is_clean and reliable <= intervals:
                 result[index] = new_text
             else:
                 unresolved.append(index)
@@ -339,7 +403,9 @@ def keep_only_hours(tile: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(cv2.LUT(gray, levels), cv2.COLOR_GRAY2BGR)
 
 
-def reread_suspicious_hours(tiles: List[np.ndarray], texts: List[str]) -> List[str]:
+def reread_suspicious_hours(
+    tiles: List[np.ndarray], texts: List[str], lines: Optional[List[int]] = None
+) -> List[str]:
     """Read some tiles again without the heading, which can garble the first hours.
 
     These are tiles that are still doubtful and tiles where an interval differs
@@ -347,6 +413,7 @@ def reread_suspicious_hours(tiles: List[np.ndarray], texts: List[str]) -> List[s
     08:00-13:00 next to 08:00-12:00. That can be correct, so the new reading is
     used only when it consists of hours that other groups have too.
     """
+    lines = lines or [0] * len(tiles)
     hours = [set(extract_intervals(text)) for text in texts]
     if sum(1 for intervals in hours if intervals) < 2:
         return texts
@@ -357,7 +424,7 @@ def reread_suspicious_hours(tiles: List[np.ndarray], texts: List[str]) -> List[s
     ]
 
     def is_suspicious(index: int) -> bool:
-        return is_doubtful_text(texts[index]) or any(
+        return has_unread_hours(texts[index], lines[index]) or any(
             (own[:5] == known[:5]) != (own[6:] == known[6:])
             for own in hours[index] - others[index]
             for known in others[index]
@@ -372,7 +439,7 @@ def reread_suspicious_hours(tiles: List[np.ndarray], texts: List[str]) -> List[s
     for index, new_text in zip(suspicious, new_texts, strict=True):
         intervals = set(extract_intervals(new_text))
         if (
-            not is_doubtful_text(new_text)
+            not has_unread_hours(new_text, lines[index])
             and len(intervals) >= max(1, len(hours[index]))
             and hours[index] & others[index] <= intervals <= others[index] | hours[index]
         ):
