@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Water outage parser and endpoint for Novoyavorivskvodokanal Telegram posts.
 - Water notices published as pictures are recognized, including their address plates.
 - `/recognition/status` lists recent channel posts and schedule images that could not be read, for the server monitoring.
+- `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
 ### Fixed
 
