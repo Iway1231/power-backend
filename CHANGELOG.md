@@ -15,10 +15,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Water outage parser and endpoint for Novoyavorivskvodokanal Telegram posts.
 - Water notices published as pictures are recognized, including their address plates.
 - `/recognition/status` lists recent channel posts and schedule images that could not be read, for the server monitoring.
+- Accidents, switching, and repairs announced outside the schedule are read with their reason, hours, groups, and exact buildings. `/mobile/home` lists them in `notices`, even when there is no schedule for the day.
+- A post or poster about restored power ends an accident at once.
+- The accident and restoration posters are recognized without a caption.
+- `/status` tells in `change` when and why a post changed or cancelled the schedule.
 - `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
 ### Fixed
 
+- A repair notice that lists several streets or buildings no longer loses all but the first or covers a whole street, and dates like "25.09.26" or "9 грудня" and two sets of hours are read.
 - The water status no longer becomes unknown between refreshes or without Redis, and follows Kyiv time in a UTC container.
 - Water notices use the address names of the Android app, so the app can match them to a saved address.
 

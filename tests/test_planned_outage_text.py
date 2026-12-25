@@ -21,7 +21,7 @@ def test_planned_outage_text_message():
             "to_time": "17:00",
             "status": "OFF",
             "address_scope": "ADDRESSES",
-            "addresses": [{"street": "курортна", "buildings": []}],
+            "addresses": [{"street": "курортна", "buildings": [], "locality": "шкло"}],
             "address": "вул. Курортна смт. Шкло",
             "settlements": [{"name": "смт. Шкло", "naftogaz": {"group": "1.2"}}],
             "naftogaz": {"group": "1.2"},

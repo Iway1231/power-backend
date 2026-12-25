@@ -35,6 +35,11 @@ async def fetch_latest_posts(limit: int = 20) -> list[dict]:
         date_el = msg.select_one("time[datetime]")
 
         text = text_el.get_text(" ", strip=True) if text_el else ""
+        lines = ""
+        if text_el:
+            for line_break in text_el.select("br"):
+                line_break.replace_with("\n")
+            lines = text_el.get_text().strip()
         image = (
             img_el["style"].split("url('")[1].split("')")[0]
             if img_el and "url" in img_el.get("style", "")
@@ -48,6 +53,8 @@ async def fetch_latest_posts(limit: int = 20) -> list[dict]:
             {
                 "post_id": msg.get("data-post"),
                 "text": text,
+                # The same text with its line breaks, which separate addresses.
+                "lines": lines,
                 "image": image,
                 "published_at": published_at,
             }

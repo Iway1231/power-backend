@@ -19,4 +19,6 @@ class PowerStatus(BaseModel):
     groups: Optional[Dict[str, GroupSchedule]] = None
     date: Optional[str] = None
     updatedAt: Optional[str] = None
+    # When and why a post changed the schedule: published_at, reason, cancelled.
+    change: Optional[dict] = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)

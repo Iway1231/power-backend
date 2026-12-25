@@ -5,8 +5,31 @@ from typing import Optional
 
 from app.group_directory import list_naftogaz_addresses
 
-STREET_RE = re.compile(r"вул\.?\s+([^\n:;]+)", re.IGNORECASE)
-BUILDING_RE = re.compile(r"\b(\d+[а-яa-zА-ЯA-Z]?(?:[-/]\d+[а-яa-zА-ЯA-Z]?)?)\b")
+BUILDING_RE = re.compile(r"\b(\d+[а-яіїєa-zА-ЯІЇЄA-Z]?(?:[-/]\d+[а-яa-zА-ЯA-Z]?)?)\b")
+
+# Posts put every address on its own line, after an emoji or before a semicolon.
+# Where a street name ends when the sentence goes on without a comma.
+_NAME_END = r"\s(?:смт|с-ще|с\.|сел\w+|житл\w+|житвов\w+|мікрорайон\w*|м\.|буде|просимо)(?=\W|$)"
+_LINE_BREAK = re.compile(r"[\n;•⚡📍🏢🏠]\ufe0f?")
+_STREET_MARK = r"(?:вул(?:иц[яіюе])?|пров(?:ул\w+)?)\b\.?"
+# The number in "50-річчя УПА" belongs to the name. An initial may end with a dot.
+_STREET = re.compile(
+    rf"{_STREET_MARK}\s*((?:\d+-\w+\s+)?[^\d,:;()\n]+?)\s*(?:\([^)]*\)\s*)?"
+    rf"(?=[,:()]|(?<=\s)\d|$|\s(?:та|і|й)\s+{_STREET_MARK}|(?<=\w{{3}})\.(?:\s|$)|{_NAME_END})",
+    re.IGNORECASE,
+)
+_BUILDING_LIST = re.compile(
+    r"[\s,:]*(?:буд(?:инк\w+)?\.?\s*)?((?:\d+\s?[А-ЯІЇЄA-Z](?!\w)|\d[\w/-]*|(?<=[,\s])[а-яіїє](?![\w/]))"
+    r"(?:\s*(?:,|та|і|й)\s*(?:\d+\s?[А-ЯІЇЄA-Z](?!\w)|\d[\w/-]*|[а-яіїє](?![\w/])))*)",
+    re.IGNORECASE,
+)
+# "Училище (Т. Шевченка 20)": an address without the word "street".
+_ADDRESS_IN_BRACKETS = re.compile(r"\(((?:[А-ЯІЇЄҐ]\.\s*)?[А-ЯІЇЄҐ][\w'’-]{3,})\s+(\d+[А-Яа-я]?)\)")
+# Kiosks or a building site on a street do not mean the whole street.
+_FACILITY = re.compile(r"павільйон|гараж|магазин|майданчик|кіоск|підстанці", re.IGNORECASE)
+_SETTLEMENT = re.compile(
+    r"(?<!\w)(?:смт|с-ще|селищ\w|сел[оі]|хут\w+|с|х)(?:\.\s*|\s+)([А-ЯІЇЄҐ][\w'’-]+)"
+)
 
 
 def normalize_name(value: Optional[str]) -> str:
@@ -26,77 +49,103 @@ def normalize_building(value: Optional[str]) -> str:
 
 
 def _building_values(value: str) -> list[str]:
-    return [normalize_building(match) for match in BUILDING_RE.findall(value)]
+    """Read "3а, б, 5" as 3А, 3Б and 5."""
+    values = []
+    number = ""
+    for item in re.split(r"\s*(?:,|\bта\b|\bі\b|\bй\b)\s*", value):
+        item = item.strip()
+        if re.fullmatch(r"[а-яіїє]", item, re.IGNORECASE):
+            if number:
+                values.append(normalize_building(number + item))
+            continue
+        item = re.sub(r"(?<=\d)[\s-]+(?=[А-ЯІЇЄ]\b)", "", item)
+        match = BUILDING_RE.search(item)
+        if match:
+            number = re.match(r"\d+", match.group(1)).group()
+            values.append(normalize_building(match.group(1)))
+    return values
 
 
-def _add_target(targets: list[dict], street: str, buildings: list[str] | None = None) -> None:
-    street = re.split(r"\s+(?:смт|с-ще)\.?\s+", street, maxsplit=1, flags=re.IGNORECASE)[0]
+def _add_target(
+    targets: list[dict], street: str, buildings: list[str], locality: Optional[str]
+) -> None:
     street = normalize_name(street)
     if not street:
         return
-    values = sorted({item for item in (buildings or []) if item})
+    values = sorted({item for item in buildings if item})
     for target in targets:
-        if target["street"] == street:
-            target["buildings"] = sorted(set(target["buildings"]) | set(values))
+        if target["street"] == street and target.get("locality") == locality:
+            # A street named without buildings is affected as a whole.
+            if target["buildings"]:
+                target["buildings"] = sorted({*target["buildings"], *values}) if values else []
             return
-    targets.append({"street": street, "buildings": values})
+    target = {"street": street, "buildings": values}
+    if locality:
+        target["locality"] = locality
+    targets.append(target)
 
 
 def extract_address_targets(text: str, city: Optional[str] = None) -> list[dict]:
     """Extract street/building targets from Telegram outage text.
 
     The parser intentionally keeps unknown facilities out of address matching.
-    A street without buildings means the whole street is affected.
+    A street without buildings means the whole street is affected. ``locality``
+    is the settlement that the text names for the street. It is not called
+    "city" because app 1.0.4 would then match everyone in that settlement.
     """
     if not text:
         return []
 
     targets: list[dict] = []
-    lines = [line.strip(" \t•⚡📍") for line in text.splitlines()]
-    current_street = ""
+    heading_locality: Optional[str] = None
+    # A street in a heading: its buildings are on the next lines.
+    open_street: Optional[tuple[str, Optional[str]]] = None
+    open_buildings: list[str] = []
 
-    for line in lines:
+    for line in _LINE_BREAK.split(text):
+        line = line.strip(" \t\ufe0f")
         if not line:
             continue
-        street_match = re.search(r"(?:^|\s)вул\.?\s+(.+)", line, re.IGNORECASE)
-        if not street_match:
-            if current_street and re.fullmatch(r"[\d\s,.;:/А-Яа-яA-Za-z-]+", line):
-                _add_target(targets, current_street, _building_values(line))
-            else:
-                current_street = ""
-            continue
+        if open_street:
+            numbers = _BUILDING_LIST.fullmatch(line.strip(" .;:"))
+            if numbers:
+                open_buildings.extend(_building_values(numbers.group(1)))
+                continue
+            # A heading without a list means the whole street.
+            _add_target(targets, open_street[0], open_buildings, open_street[1])
+            open_street, open_buildings = None, []
 
-        body = street_match.group(1).strip(" .;:")
-        # Posts often say "вул. Мазепи та вул. Пасічника".
-        parts = re.split(r"\s+та\s+вул\.?\s+", body, flags=re.IGNORECASE)
-        current_street = ""
-        for part in parts:
-            part = part.strip(" .;:")
-            building_match = re.search(r"[,;:]\s*(\d.*)$", part)
-            if building_match:
-                street = part[: building_match.start()]
-                buildings = _building_values(building_match.group(1))
+        streets = list(_STREET.finditer(line))
+        settlement = _SETTLEMENT.search(line)
+        if settlement and streets and "," in line[streets[0].end() : settlement.start()]:
+            # "вул. Шевченка 23, с. Солуги": the next item, not the street's village.
+            settlement = None
+        locality = normalize_name(settlement.group(1)) if settlement else heading_locality
+        if settlement and "адрес" in line.lower():
+            # "у смт Шкло за такими адресами:" is about the lines below too.
+            heading_locality = locality
+        for index, match in enumerate(streets):
+            numbers = _BUILDING_LIST.match(line, match.end())
+            if numbers:
+                buildings = _building_values(numbers.group(1))
+                _add_target(targets, match.group(1), buildings, locality)
+                continue
+            if _FACILITY.search(line[: match.start()]):
+                continue
+            is_last = index == len(streets) - 1
+            if is_last and line.rstrip().endswith(":"):
+                open_street = (match.group(1), locality)
             else:
-                number_match = re.search(
-                    r"\s+(\d+[А-Яа-яA-Za-z]?(?:[-/]\d+[А-Яа-яA-Za-z]?)?(?:\s*,.*)?)$", part
-                )
-                if number_match:
-                    street = part[: number_match.start()]
-                    buildings = _building_values(number_match.group(1))
-                else:
-                    street, buildings = part, []
-            _add_target(targets, street, buildings)
-            if not buildings:
-                current_street = street
+                _add_target(targets, match.group(1), [], locality)
+        for match in _ADDRESS_IN_BRACKETS.finditer(line):
+            _add_target(targets, match.group(1), _building_values(match.group(2)), locality)
 
-    result = []
+    if open_street:
+        _add_target(targets, open_street[0], open_buildings, open_street[1])
     normalized_city = normalize_name(city)
-    for target in targets:
-        item = {"street": target["street"], "buildings": target["buildings"]}
-        if normalized_city:
-            item["city"] = normalized_city
-        result.append(item)
-    return result
+    if normalized_city:
+        targets = [{**target, "city": normalized_city} for target in targets]
+    return targets
 
 
 def extract_entity_targets(text: str) -> list[dict]:
@@ -160,6 +209,14 @@ def find_group_places(text: str, group: str) -> list[dict]:
     return places
 
 
+def same_street(first: Optional[str], second: Optional[str]) -> bool:
+    """Compare names that may be written with an initial, in full, or with the surname alone."""
+    left, right = normalize_name(first).split(), normalize_name(second).split()
+    if not left or not right or left[-1] != right[-1]:
+        return False
+    return len(left) == 1 or len(right) == 1 or left[0][0] == right[0][0]
+
+
 def address_matches(
     target: dict,
     city: Optional[str],
@@ -169,7 +226,9 @@ def address_matches(
     """Return true when a parsed target covers a user's selected address."""
     if target.get("city") and normalize_name(target["city"]) != normalize_name(city):
         return False
-    if normalize_name(target.get("street")) != normalize_name(street):
+    if city and target.get("locality") and target["locality"] != normalize_name(city):
+        return False
+    if not same_street(target.get("street"), street):
         return False
     buildings = {normalize_building(value) for value in target.get("buildings", [])}
     return not buildings or normalize_building(building) in buildings
