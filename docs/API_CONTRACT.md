@@ -46,7 +46,10 @@ GET /api/v1/mobile/home?operator=loe&city=Шкло&street=1-го%20Травня&
 
 `/mobile/home` returns `schema_version`, `updated_at`, `overall_status`, `primary`, and `sections`. Each section contains `id`, `label`, `operator`, `has_outage`, `status`, `title`, `subtitle`, `details`, `date`, `outages`, `intervals`, `source_available`, and `source`.
 
-When the electricity source has no data, `/mobile/home` still returns `200` with the other sections: the electricity section has `status` `UNKNOWN`, `has_outage` `null`, and `source_available` `false`. `/status` and `/my-status` return `503` in that case.
+When the electricity source has no data, `/mobile/home` still returns `200` with the other sections: the electricity section has `status` `UNKNOWN`, `has_outage` `null`, and `source_available` `false`. The other two endpoints tell a missing schedule from a failure:
+
+- The channel was read and has no schedule for today yet: `/my-status` returns `200` with `status` `UNKNOWN`, `has_outage` `null`, `date` `null`, and `source_available` `false`. `/status` returns `503` with the code `schedule_not_published`; it stays an error because the installed app replaces its cached schedule with any `200` answer and would then show that no outages were found.
+- The channel could not be read, or a recent post in it was not understood: both return `503` with the code `http_error`.
 
 In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed), `ON` (the schedule shows no outages), or `UNKNOWN` (the group could not be read from the schedule image, so its `outages` are empty). `/my-status` returns `has_outage` `null` for an `UNKNOWN` group.
 
@@ -72,6 +75,7 @@ Important codes:
 - `invalid_api_key` (`401`) - missing or incorrect key;
 - `rate_limit_exceeded` (`429`) - retry after the `Retry-After` header;
 - `upstream_unavailable` (`503`) - retry with backoff;
+- `schedule_not_published` (`503`, only `/status`) - the source works but has no schedule for today yet, so an immediate retry does not help;
 - `city_not_found`, `street_not_found`, `building_not_found` (`404`) - selection mismatch.
 
 Android should show a cached result for temporary `429`/`503` failures, retry with exponential backoff, and display `request_id` when asking for support.

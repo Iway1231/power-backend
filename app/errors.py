@@ -8,6 +8,18 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 
+class SchedulePendingError(HTTPException):
+    """The source works, but it has no schedule for today yet.
+
+    It stays a 503 so that installed apps keep the status they have cached.
+    """
+
+    code = "schedule_not_published"
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail="No power schedule is published for today yet")
+
+
 def error_payload(request: Request, code: str, message: str, details=None) -> dict:
     payload = {"code": code, "message": message}
     if details is not None:
@@ -53,7 +65,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content=error_payload(request, "http_error", str(exc.detail)),
+            content=error_payload(request, getattr(exc, "code", "http_error"), str(exc.detail)),
             headers=exc.headers,
         )
 

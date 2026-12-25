@@ -19,6 +19,7 @@ from fastapi import APIRouter, HTTPException, Query
 from app import config
 from app.address_matching import address_matches
 from app.config import GROUP_ORDER
+from app.errors import SchedulePendingError
 from app.group_directory import (
     infer_groups_for_address,
     list_naftogaz_addresses,
@@ -82,6 +83,8 @@ INCOMPLETE_SCHEDULE_NOTE = "Графік прочитано не повніст�
 # A schedule image is about its own or the next day, so older ones are useless.
 IMAGE_MAX_AGE_SECONDS = 3 * 24 * 60 * 60
 _logged_unknown_posts: dict[str, None] = {}
+# The day the channel was last seen without a schedule, and when it was checked.
+_no_schedule_seen: Optional[tuple[str, float]] = None
 
 
 class StatusRefreshUnavailable(RuntimeError):
@@ -123,6 +126,25 @@ def _valid_status_date(value: object) -> Optional[str]:
         return date.fromisoformat(value).isoformat()
     except ValueError:
         return None
+
+
+def _remember_no_schedule(status_date: Optional[str]) -> None:
+    global _no_schedule_seen
+    _no_schedule_seen = (status_date, time.monotonic()) if status_date else None
+
+
+def _is_schedule_pending() -> bool:
+    """Whether a recent read of the channel showed that today has no schedule yet.
+
+    An old answer does not count: the channel may have become unavailable since.
+    """
+    if _no_schedule_seen is None:
+        return False
+    status_date, checked_at = _no_schedule_seen
+    return (
+        status_date == current_status_date()
+        and time.monotonic() - checked_at <= STATUS_MAX_AGE_SECONDS
+    )
 
 
 def _is_current_dated_status(status: dict | PowerStatus) -> bool:
@@ -638,6 +660,23 @@ def build_electricity_unavailable(operator: str, group: Optional[str]) -> dict:
     }
 
 
+def build_schedule_pending(group: str) -> dict:
+    """Personal status while the channel has no schedule for today."""
+    return {
+        **build_personal_status_error(
+            "naftogaz",
+            "Графіка на сьогодні ще немає",
+            "Немає даних про світло",
+            "Графіка на сьогодні ще немає",
+            [build_detail("Група", group)],
+        ),
+        "group": group,
+        "outages": [],
+        "date": None,
+        "source_available": False,
+    }
+
+
 def infer_status(has_outage) -> str:
     if has_outage is True:
         return "OFF"
@@ -1017,6 +1056,8 @@ async def get_power_status():
     cached = await get_cached_power_status()
     if cached is not None:
         return cached
+    if _is_schedule_pending():
+        raise SchedulePendingError()
     raise HTTPException(
         status_code=503,
         detail="Power status is temporarily unavailable",
@@ -1308,6 +1349,14 @@ def _is_old_post(post: dict) -> bool:
     return _current_local_datetime().timestamp() - published > IMAGE_MAX_AGE_SECONDS
 
 
+def _may_concern_today(post: dict) -> bool:
+    """Schedules are published for the same or the next day."""
+    published = _published_local_datetime(post.get("published_at"))
+    if published is None:
+        return True
+    return published.date() >= _current_local_datetime().date() - timedelta(days=1)
+
+
 def _log_unknown_post(post: dict) -> None:
     """Report a schedule post that was not understood, once per post."""
     post_id = str(post.get("post_id"))
@@ -1426,6 +1475,8 @@ async def _fetch_power_status():
     bases: dict[str, dict] = {}
     updates: dict[str, list[dict]] = {}
     planned: dict[str, list[dict]] = {}
+    # A recent post that was not understood may be today's schedule.
+    all_read = bool(posts)
 
     async def refresh_day(status_date: str) -> None:
         base = bases.get(status_date)
@@ -1511,13 +1562,16 @@ async def _fetch_power_status():
                 text_dates.add(status_date)
         elif is_schedule_related(text) and not post.get("image"):
             _log_unknown_post(post)
+            all_read = all_read and not _may_concern_today(post)
 
     for status_date in sorted(text_dates):
         await refresh_day(status_date)
 
     for post in image_posts:
+        image_read = False
         try:
             if post["image"] in seen_images:
+                image_read = True
                 continue
             seen_images.add(post["image"])
 
@@ -1559,6 +1613,7 @@ async def _fetch_power_status():
             parsed_image = build_status_from_ocr(ocr, post.get("published_at"))
             if not parsed_image:
                 continue
+            image_read = _valid_status_date(parsed_image.get("date")) is not None
             # Today's image matters even after its last slot: a later post can
             # still extend it.
             if parsed_image.get("date") != today and not is_group_schedule_active(parsed_image):
@@ -1570,11 +1625,15 @@ async def _fetch_power_status():
 
         except Exception as e:
             logger.error("OCR error: %s", e, exc_info=True)
+        finally:
+            if not image_read and _may_concern_today(post):
+                all_read = False
 
+    current = await load_dated_status(today)
+    _remember_no_schedule(today if current is None and all_read else None)
     if not candidates:
         raise StatusRefreshUnavailable("No valid dated status was produced by the upstream source")
 
-    current = await load_dated_status(current_status_date())
     if current is not None and _is_current_dated_status(current):
         return current
     newest = next(iter(candidates.values()))
@@ -1596,7 +1655,10 @@ async def get_my_status(
     normalized_operator = operator.lower().strip()
 
     if normalized_operator in ("naftogaz", "нафтогаз"):
-        status = (await get_power_status()).dict()
+        try:
+            status = (await get_power_status()).dict()
+        except SchedulePendingError:
+            status = None
         if not group and city and street and building:
             inferred_groups = infer_groups_for_address(f"{city} {street} {building}")
             if len(inferred_groups) == 1:
@@ -1608,6 +1670,10 @@ async def get_my_status(
                 "Не вибрано групу",
                 "Оберіть групу Нафтогазу для перевірки статусу",
             )
+        if status is None:
+            if group in GROUP_ORDER:
+                return build_schedule_pending(group)
+            status = {}
         return build_my_naftogaz_status(status, group, city=city, street=street, building=building)
 
     if normalized_operator in ("loe", "львівобленерго", "lvivoblenergo"):

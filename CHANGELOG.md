@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Schedule cards are found on the image itself, so uneven margins no longer give a group the hours of its neighbour.
 - Hours touched by the heading, hours until 24:00, and hours with a stray space are read correctly.
 - A group whose hours were read only in part is marked `incomplete`, and the rest of its day is unknown instead of having power.
+- `/my-status` answers `UNKNOWN` instead of `503` while today's schedule is not published, and `/status` names this case with the error code `schedule_not_published`.
 
 ### Changed
 
