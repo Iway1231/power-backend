@@ -17,7 +17,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 
 from app import config
-from app.address_matching import address_matches
+from app.address_matching import address_matches, normalize_name
 from app.config import GROUP_ORDER
 from app.errors import SchedulePendingError
 from app.group_directory import (
@@ -786,6 +786,14 @@ def match_planned_intervals(
     """Outages outside the schedule that affect this group or address."""
     matching_intervals = []
     for interval in status.get("intervals") or []:
+        if interval.get("partial") and street:
+            # Only the named places of the group are affected.
+            if any(
+                normalize_name(street) in normalize_name(entity.get("name"))
+                for entity in interval.get("entities") or []
+            ):
+                matching_intervals.append(interval)
+            continue
         naftogaz = interval.get("naftogaz") or {}
         group_match = naftogaz.get("group") == group or group in (naftogaz.get("groups") or [])
         if not group_match:
@@ -823,23 +831,26 @@ def build_my_naftogaz_status(
             "source": status,
         }
 
-    if status.get("type") == "GROUP_SCHEDULE":
+    planned_intervals = [
+        interval
+        for interval in match_planned_intervals(status, group, city, street, building)
+        if is_schedule_interval_active(
+            status.get("date"),
+            f"{interval.get('from_time')}-{interval.get('to_time')}",
+            now=now,
+        )
+    ]
+    # A day without scheduled outages can still have an emergency.
+    if status.get("type") == "GROUP_SCHEDULE" or (
+        status.get("type") == "DAILY_STATUS" and planned_intervals
+    ):
         group_status = (status.get("groups") or {}).get(group, {})
         outages = active_schedule_intervals(
             status.get("date"), group_status.get("outages") or [], now=now
         )
         # An emergency can switch a group off outside its scheduled hours.
-        extra_intervals = [
-            interval
-            for interval in match_planned_intervals(status, group, city, street, building)
-            if is_schedule_interval_active(
-                status.get("date"),
-                f"{interval.get('from_time')}-{interval.get('to_time')}",
-                now=now,
-            )
-        ]
         outages = sorted(
-            {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in extra_intervals)}
+            {*outages, *(f"{item['from_time']}-{item['to_time']}" for item in planned_intervals)}
         )
         incomplete = bool(group_status.get("incomplete"))
         if not outages and (incomplete or group_status.get("status", "UNKNOWN") == "UNKNOWN"):
@@ -865,7 +876,7 @@ def build_my_naftogaz_status(
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
             "outages": outages,
-            **({"intervals": extra_intervals} if extra_intervals else {}),
+            **({"intervals": planned_intervals} if planned_intervals else {}),
             "title": "Зараз є відключення" if has_outage else "Світло має бути",
             "subtitle": f"Група {group}: {', '.join(outages)}"
             if has_outage
@@ -883,14 +894,13 @@ def build_my_naftogaz_status(
         }
 
     if status.get("type") == "PLANNED_OUTAGE":
-        matching_intervals = match_planned_intervals(status, group, city, street, building)
-        has_outage = bool(matching_intervals)
+        has_outage = bool(planned_intervals)
         return {
             "operator": "naftogaz",
             "group": group,
             "has_outage": has_outage,
             "status": "OFF" if has_outage else "ON",
-            "intervals": matching_intervals,
+            "intervals": planned_intervals,
             "title": "Є планове відключення" if has_outage else "Світло має бути",
             "subtitle": f"Для групи {group} знайдено планове відключення"
             if has_outage
@@ -898,7 +908,7 @@ def build_my_naftogaz_status(
             "details": [
                 build_detail("Група", group),
                 build_detail("Дата", status.get("date")),
-                build_detail("Інтервали", matching_intervals),
+                build_detail("Інтервали", planned_intervals),
             ],
             "message": "Є планове відключення"
             if has_outage

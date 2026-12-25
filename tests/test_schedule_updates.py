@@ -9,6 +9,7 @@ import pytest
 from app import api
 from app.config import GROUP_ORDER
 from app.models import PowerStatus
+from app.ocr import extract_schedule_from_image
 from app.parser import parse_power_text
 from app.schedule_updates import apply_schedule_updates, parse_schedule_update
 
@@ -356,10 +357,48 @@ def test_emergency_is_shown_next_to_the_schedule(channel):
     assert not later["intervals"]
 
 
-def test_emergency_names_all_groups():
-    interval = parse_power_text(EMERGENCY_POST["text"])["intervals"][0]
+def test_partly_affected_group_is_limited_to_its_named_places():
+    whole, partial = parse_power_text(EMERGENCY_POST["text"])["intervals"]
 
-    assert interval["naftogaz"] == {"groups": ["1.1", "1.2"]}
+    assert whole["naftogaz"] == {"group": "1.1"}
+    assert "entities" not in whole
+    assert partial["naftogaz"] == {"group": "1.2"}
+    # The app compares these with the address names from /naftogaz/groups.
+    assert [place["name"] for place in partial["entities"]] == [
+        "Промзона «Дирекція» колишньої «СІРКИ»",
+        "Житловий масив «Дачі»",
+        "Житловий масив «Дачі 2»",
+        "Житловий масив «Гірник»",
+    ]
+
+
+@pytest.mark.parametrize("places", ["(масиви «Дачі», «Невідомий»)", ""], ids=["unknown", "none"])
+def test_partly_affected_group_without_known_places_is_fully_off(places):
+    text = f"24.12.2026 р. з 13:00 до 14:00 буде припинено електропостачання частково споживачів гр. 1.2 {places}"
+
+    (interval,) = parse_power_text(text)["intervals"]
+
+    assert interval["naftogaz"] == {"group": "1.2"}
+    assert "entities" not in interval
+
+
+@pytest.mark.parametrize(
+    ("city", "street", "expected"),
+    [
+        ("Новояворівськ", "Житловий масив «Дачі»", "OFF"),
+        ("Новояворівськ", "Житловий масив «Гірник»", "OFF"),
+        ("Новояворівськ", "ж/м «Нафтуся»", "ON"),
+        ("Шкло", "Курортна", "ON"),
+    ],
+)
+def test_only_named_places_of_a_partly_affected_group_are_off(channel, city, street, expected):
+    status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=NO_OUTAGES)
+
+    mine = api.build_my_naftogaz_status(
+        status, "1.2", now=local(f"{DAY}T12:55"), city=city, street=street, building="1"
+    )
+
+    assert mine["status"] == expected
 
 
 def test_cancellation_and_restart_change_the_day(channel):
@@ -496,3 +535,97 @@ def test_partly_read_group_keeps_its_hours_and_is_marked(channel):
     assert is_marked(other)
     assert not is_marked(named)
     assert not is_marked(cancel)
+
+
+# ------------------------------------------ "tomorrow without outages" image
+
+NO_OUTAGES = {
+    "type": "NO_OUTAGES",
+    "day": "tomorrow",
+    "groups": {},
+    "date": None,
+    "confidence": 0.9,
+}
+
+
+def test_real_no_outages_image_is_recognized():
+    result = extract_schedule_from_image("tests/images/channel/530.jpg")
+
+    assert (result["type"], result["day"], result["groups"]) == ("NO_OUTAGES", "tomorrow", {})
+
+
+@pytest.mark.parametrize(
+    ("published", "expected"),
+    [
+        ("2026-12-23T19:33:50+00:00", "2026-12-24"),
+        ("2026-12-23T21:59:00+00:00", "2026-12-24"),
+        ("2026-12-23T22:01:00+00:00", "2026-12-25"),
+    ],
+    ids=["evening", "before-midnight-in-kyiv", "after-midnight-in-kyiv"],
+)
+def test_no_outages_image_covers_the_day_after_its_post(published, expected):
+    assert api.build_status_from_ocr(NO_OUTAGES, published)["date"] == expected
+
+
+def test_reused_no_outages_image_gets_a_new_date(channel):
+    yesterday = {**IMAGE_POST, "post_id": "a"}
+    today = {
+        **IMAGE_POST,
+        "post_id": "b",
+        "image": "https://example.test/532.jpg",
+        "published_at": f"{DAY}T19:00:00+00:00",
+    }
+
+    status = channel([yesterday, today], "21:05", ocr=NO_OUTAGES)
+
+    assert (status["type"], status["date"]) == ("DAILY_STATUS", DAY)
+    tomorrow = asyncio.run(api.load_dated_status("2026-12-25"))
+    assert (tomorrow.type, tomorrow.date) == ("DAILY_STATUS", "2026-12-25")
+
+
+def test_limits_can_start_on_a_day_without_outages(channel):
+    limits = text_post(
+        f"{DAY}T12:40:00+00:00",
+        "⚡️ з 15:00 вводяться ГПВ у обсязі 0,5 черги. Відключаємо групу 3.2.",
+    )
+
+    status = channel([IMAGE_POST, limits], "14:45", ocr=NO_OUTAGES)
+
+    assert outages(status) == {"3.2": ["15:00-19:00"]}
+    assert {value["status"] for g, value in status["groups"].items() if g != "3.2"} == {"ON"}
+
+
+def my_status(status, group, at):
+    result = api.build_my_naftogaz_status(status, group, now=local(f"{DAY}T{at}"))
+    return result["status"], result.get("outages")
+
+
+def test_emergency_on_a_day_without_outages(channel):
+    status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=NO_OUTAGES)
+
+    assert (status["type"], status["date"]) == ("DAILY_STATUS", DAY)
+    assert my_status(status, "1.1", "12:55") == ("OFF", ["13:00-14:00"])
+    assert my_status(status, "1.1", "14:05") == ("ON", [])
+    assert my_status(status, "3.1", "12:55") == ("ON", [])
+
+    later = channel([IMAGE_POST, EMERGENCY_POST], "14:05", ocr=NO_OUTAGES)
+
+    assert not later["intervals"]
+    assert my_status(later, "1.1", "14:05") == ("ON", [])
+
+
+def test_emergency_does_not_touch_the_next_day(channel):
+    tomorrow = {**IMAGE_POST, "post_id": "b", "published_at": f"{DAY}T10:55:00+00:00"}
+
+    channel([tomorrow, EMERGENCY_POST], "12:56", ocr=NO_OUTAGES)
+
+    assert not asyncio.run(api.load_dated_status("2026-12-25")).intervals
+
+
+def test_emergency_without_a_schedule_leaves_other_groups_on(channel):
+    status = channel([EMERGENCY_POST], "12:55")
+
+    assert status["type"] == "PLANNED_OUTAGE"
+    assert my_status(status, "1.1", "12:55")[0] == "OFF"
+    assert my_status(status, "3.1", "12:55")[0] == "ON"
+    assert my_status(status, "1.1", "14:05")[0] == "ON"

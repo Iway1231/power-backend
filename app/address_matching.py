@@ -138,6 +138,28 @@ def extract_entity_targets(text: str) -> list[dict]:
     ]
 
 
+def find_group_places(text: str, group: str) -> list[dict]:
+    """Find the places of a group that are quoted in the text, like «Дачі».
+
+    Returns nothing if any quoted name is unknown: missing an affected place is
+    worse than warning the whole group.
+    """
+    places = []
+    for quoted in re.findall(r"«([^»]+)»", text):
+        name = normalize_name(quoted)
+        found = [
+            address
+            for address in list_naftogaz_addresses(group)
+            if name in map(normalize_name, re.findall(r"«([^»]+)»", address.get("name") or ""))
+        ]
+        if not found:
+            return []
+        places.extend(
+            {"type": address["type"], "name": address["name"], "group": group} for address in found
+        )
+    return places
+
+
 def address_matches(
     target: dict,
     city: Optional[str],
