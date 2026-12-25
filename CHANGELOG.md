@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Runtime data is written under a configurable data directory.
 - API routes now include request validation metadata and OpenAPI tags.
 - The home screen still shows water when there is no electricity data, instead of failing with `503`.
+- Lvivoblenergo city and street lists are cached for a day, so most address lookups need one upstream request instead of three. Outage groups are still refreshed every 5 minutes.
 - Different Lvivoblenergo address lookups run in parallel (4 at a time by default), and identical ones share one request.
 - Schedule images are recognized once and in a single Tesseract process per tile set, which greatly reduces CPU load.
 - Schedule times are read more accurately, and unclear groups are read again at a larger scale.

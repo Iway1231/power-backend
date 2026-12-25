@@ -252,3 +252,89 @@ async def test_failed_loe_request_reaches_every_waiter_and_can_be_repeated(monke
     with pytest.raises(httpx.ConnectError):
         await loe.fetch(1)
     assert len(loe.requests) == 2
+
+
+class FakeRedis:
+    def __init__(self):
+        self.values = {}
+
+    async def get_json(self, key):
+        return self.values.get(key, (None, None))[0]
+
+    async def set_json(self, key, value, ttl_seconds):
+        self.values[key] = value, ttl_seconds
+        return True
+
+
+class FakeUpstream:
+    """Answers every request at once with the given body and records the paths."""
+
+    def __init__(self, monkeypatch, body=None, content=None):
+        self.paths = []
+        self.body = {"hydra:member": [{"id": 1}]} if body is None else body
+        self.redis = FakeRedis()
+        fake = self
+
+        class Client(FailingAsyncClient):
+            async def get(self, url, params, headers):
+                fake.paths.append(url.rsplit("/", 1)[-1])
+                kwargs = {"json": fake.body} if content is None else {"content": content}
+                return httpx.Response(200, request=httpx.Request("GET", url), **kwargs)
+
+        clear_loe_cache()
+        monkeypatch.setattr("app.loe_api.httpx.AsyncClient", Client)
+        monkeypatch.setattr("app.loe_api._redis_store", self.redis)
+        monkeypatch.setattr("app.loe_api.time.time", lambda: self.now)
+        self.now = 1_000_000.0
+
+
+@pytest.mark.asyncio
+async def test_city_and_street_lists_outlive_outage_groups(monkeypatch):
+    upstream = FakeUpstream(monkeypatch)
+    paths = ["pw_cities", "pw_streets", "pw_accounts"]
+    for path in paths:
+        await fetch_loe_collection(path, {})
+
+    upstream.now += 301
+    for path in paths:
+        await fetch_loe_collection(path, {})
+    assert upstream.paths == [*paths, "pw_accounts"]
+
+    upstream.now += 86400
+    await fetch_loe_collection("pw_streets", {})
+    assert upstream.paths[-1] == "pw_streets"
+
+
+@pytest.mark.asyncio
+async def test_empty_city_list_is_kept_only_briefly(monkeypatch):
+    upstream = FakeUpstream(monkeypatch, body={"hydra:member": []})
+    await fetch_loe_collection("pw_cities", {})
+    assert [ttl for _, ttl in upstream.redis.values.values()] == [300]
+
+    upstream.now += 301
+    upstream.body = {"hydra:member": [{"id": 1}]}
+    assert await fetch_loe_collection("pw_cities", {}) == upstream.body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [b"<html>busy</html>", b"[]", b'{"error": "busy"}'])
+async def test_unusable_loe_response_is_an_upstream_error_and_not_cached(monkeypatch, content):
+    upstream = FakeUpstream(monkeypatch, content=content)
+    with pytest.raises(httpx.HTTPError):
+        await fetch_loe_collection("pw_cities", {})
+    assert upstream.redis.values == {}
+    assert get_stale_loe_collection("pw_cities", {}) is None
+
+
+@pytest.mark.asyncio
+async def test_restart_uses_redis_without_extending_the_lifetime(monkeypatch):
+    upstream = FakeUpstream(monkeypatch)
+    await fetch_loe_collection("pw_accounts", {})
+    upstream.now += 200
+    clear_loe_cache()  # a restart loses memory, Redis stays
+    await fetch_loe_collection("pw_accounts", {})
+    assert len(upstream.paths) == 1
+
+    upstream.now += 101
+    await fetch_loe_collection("pw_accounts", {})
+    assert len(upstream.paths) == 2

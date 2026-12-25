@@ -59,6 +59,7 @@ class Settings(BaseModel):
 
     status_cache_ttl_seconds: int = Field(default=90, ge=1, le=3600)
     loe_cache_ttl_seconds: int = Field(default=300, ge=1, le=86400)
+    loe_directory_cache_ttl_seconds: int = Field(default=86400, ge=1, le=604800)
     loe_otg_id: int = Field(default=73, ge=1)
     loe_max_concurrent_requests: int = Field(default=4, ge=1, le=20)
     request_timeout_seconds: float = Field(default=90.0, gt=0, le=120)
@@ -125,6 +126,7 @@ def load_settings() -> Settings:
         timezone=os.getenv("TIMEZONE", "Europe/Kyiv"),
         status_cache_ttl_seconds=os.getenv("STATUS_CACHE_TTL_SECONDS", "90"),
         loe_cache_ttl_seconds=os.getenv("LOE_CACHE_TTL_SECONDS", "300"),
+        loe_directory_cache_ttl_seconds=os.getenv("LOE_DIRECTORY_CACHE_TTL_SECONDS", "86400"),
         loe_otg_id=os.getenv("LOE_OTG_ID", "73"),
         loe_max_concurrent_requests=os.getenv("LOE_MAX_CONCURRENT_REQUESTS", "4"),
         request_timeout_seconds=os.getenv("REQUEST_TIMEOUT_SECONDS", "90"),
