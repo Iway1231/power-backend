@@ -735,7 +735,8 @@ def build_water_mobile_section(status: dict) -> dict:
         has_outage = is_outage
 
     normalized = {
-        **status,
+        # The full list belongs to /water/status; this section shows one notice.
+        **{key: value for key, value in status.items() if key != "notices"},
         "has_outage": has_outage,
         "status": infer_status(has_outage),
         "title": (

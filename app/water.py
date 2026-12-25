@@ -393,6 +393,9 @@ def is_water_outage_currently_active(outage: dict, now: Optional[datetime] = Non
 def build_water_status(notices: list[dict]) -> dict:
     """Pick the notice that matters now: a current outage, then the nearest one.
 
+    Outages in different places can overlap, so `notices` holds all of them in
+    the same order. App versions up to 1.0.4 read only the fields of the first.
+
     This runs on every request, so an outage starts and ends on time even
     between refreshes.
     """
@@ -408,15 +411,18 @@ def build_water_status(notices: list[dict]) -> dict:
     if relevant:
         # Newer posts repeat and extend older ones, so they win a tie.
         relevant.sort(key=lambda item: item.get("published_at") or "", reverse=True)
-        chosen = min(
-            relevant,
+        relevant.sort(
             key=lambda item: (
                 item["has_outage"] is not True,
                 item["date"],
                 item.get("from_time") or "",
-            ),
+            )
         )
-        return {key: value for key, value in chosen.items() if key not in INTERNAL_FIELDS}
+        public = [
+            {key: value for key, value in item.items() if key not in INTERNAL_FIELDS}
+            for item in relevant
+        ]
+        return {**public[0], "notices": public}
 
     return {
         "operator": "Новояворівськводоканал",
@@ -424,6 +430,7 @@ def build_water_status(notices: list[dict]) -> dict:
         "has_outage": False,
         "message": "Актуальних повідомлень про відключення води немає",
         "channel": "vodocanal_nya",
+        "notices": [],
     }
 
 
@@ -446,6 +453,7 @@ async def get_cached_water_status():
         "message": "Очікується оновлення даних водоканалу",
         "channel": "vodocanal_nya",
         "source_available": False,
+        "notices": [],
     }
 
 

@@ -162,9 +162,26 @@ Example response:
   "source": "telegram",
   "channel": "vodocanal_nya",
   "confidence": 1.0,
-  "has_outage": true
+  "has_outage": true,
+  "notices": [
+    {
+      "operator": "Новояворівськводоканал",
+      "type": "WATER_OUTAGE",
+      "message": "Тимчасове припинення водопостачання",
+      "date": "2026-06-09",
+      "from_time": "10:00",
+      "to_time": "17:00",
+      "locations": ["Зелена", "Львівська, буд. 3", "Когути"],
+      "source": "telegram",
+      "channel": "vodocanal_nya",
+      "confidence": 1.0,
+      "has_outage": true
+    }
+  ]
 }
 ```
+
+Several outages can be announced at once for different places. `notices` lists every current and upcoming one: current outages first, then by date and start time, and a newer post before an older one when these are equal. The other fields repeat the first notice for app versions up to 1.0.4. Without any notices the list is empty.
 
 Notices published as pictures are recognized with Tesseract, once per picture. `locations` uses the address names of the Android app (`<street>, буд. <number>`, settlements without `с.`). An empty list means the whole community. `to_time` is `null` when the utility has not said when supply returns.
 

@@ -57,6 +57,16 @@ In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed),
 
 A group whose hours were read only in part has `incomplete` `true`: the listed outages are correct, but there may be more, so do not show the rest of the day as having power. `/my-status` then returns `OFF` during a listed outage and `UNKNOWN` at any other time, with `incomplete` `true` while listed outages remain. The mark disappears when a later channel post names the group or cancels all limits.
 
+## Water
+
+```http
+GET /api/v1/water/status
+```
+
+`notices` lists every current and upcoming outage, most relevant first; it is empty when there are none. Outages in different places can overlap, so look for the user's address in the `locations` of each notice (no `locations` means the whole community). Each notice has its own `has_outage`: `true` now, `false` later, `null` when the notice does not give enough hours to tell.
+
+The fields next to `notices` repeat the first notice. App versions up to 1.0.4 read only those, so keep them.
+
 ## Error Contract
 
 All errors use this shape:
