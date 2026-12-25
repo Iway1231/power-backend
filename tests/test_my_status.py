@@ -127,7 +127,7 @@ def test_my_naftogaz_status_for_planned_outage_group():
         "date": "2026-06-07",
     }
 
-    result = build_my_naftogaz_status(status, "1.2")
+    result = build_my_naftogaz_status(status, "1.2", now=datetime(2026, 6, 7, 10))
 
     assert result["has_outage"] is True
     assert result["status"] == "OFF"
@@ -430,6 +430,7 @@ async def test_get_my_status_unknown_operator():
 
 
 def test_my_naftogaz_status_matches_multi_group_entity_notice():
+    now = datetime(2026, 8, 10, 10)
     status = {
         "type": "PLANNED_OUTAGE",
         "date": "2026-08-10",
@@ -448,6 +449,6 @@ def test_my_naftogaz_status_matches_multi_group_entity_notice():
         ],
     }
 
-    assert build_my_naftogaz_status(status, "3.1")["has_outage"] is True
-    assert build_my_naftogaz_status(status, "6.1")["has_outage"] is True
-    assert build_my_naftogaz_status(status, "2.1")["has_outage"] is False
+    assert build_my_naftogaz_status(status, "3.1", now=now)["has_outage"] is True
+    assert build_my_naftogaz_status(status, "6.1", now=now)["has_outage"] is True
+    assert build_my_naftogaz_status(status, "2.1", now=now)["has_outage"] is False
