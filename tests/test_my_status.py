@@ -22,7 +22,7 @@ def test_my_naftogaz_status_for_group_schedule_outage():
         "date": "2026-06-07",
     }
 
-    result = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 7, 0))
+    result = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 9, 0))
 
     assert result == {
         "operator": "naftogaz",
@@ -30,6 +30,7 @@ def test_my_naftogaz_status_for_group_schedule_outage():
         "has_outage": True,
         "status": "OFF",
         "outages": ["08:00-12:00"],
+        "active_intervals": ["08:00-12:00"],
         "title": "Зараз є відключення",
         "subtitle": "Група 2.1: 08:00-12:00",
         "details": [
@@ -64,11 +65,14 @@ def test_my_naftogaz_status_for_a_partly_read_group():
         "date": "2026-06-07",
     }
 
-    before = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 9))
+    early = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 7))
+    during = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 9))
     after = build_my_naftogaz_status(status, "2.1", now=datetime(2026, 6, 7, 13))
 
-    assert (before["status"], before["incomplete"]) == ("OFF", True)
-    assert before["details"][-1]["value"] == INCOMPLETE_SCHEDULE_NOTE
+    assert (early["status"], early["incomplete"]) == ("UNKNOWN", True)
+    assert early["outages"] == ["08:00-12:00"]
+    assert (during["status"], during["incomplete"]) == ("OFF", True)
+    assert during["details"][-1]["value"] == INCOMPLETE_SCHEDULE_NOTE
     assert (after["status"], after["has_outage"]) == ("UNKNOWN", None)
     assert "не повністю" in after["subtitle"]
 
@@ -86,6 +90,39 @@ def test_my_naftogaz_status_for_group_schedule_without_outage():
     assert result["status"] == "ON"
     assert result["outages"] == []
     assert result["title"] == "Світло має бути"
+
+
+@pytest.mark.parametrize(
+    ("hour", "status", "active"),
+    [(9, "ON", []), (20, "OFF", ["20:00-23:00"]), (22, "OFF", ["20:00-23:00"])],
+)
+def test_my_naftogaz_status_is_off_only_during_the_interval(hour, status, active):
+    schedule = {
+        "type": "GROUP_SCHEDULE",
+        "groups": build_group_state({"2.1": ["20:00-23:00"]}),
+        "date": "2026-12-24",
+    }
+
+    result = build_my_naftogaz_status(schedule, "2.1", now=datetime(2026, 12, 24, hour, 0))
+
+    assert result["status"] == status
+    assert result["has_outage"] is (status == "OFF")
+    assert result["active_intervals"] == active
+    # The planned hours stay visible before the outage starts.
+    assert result["outages"] == ["20:00-23:00"]
+    assert result["subtitle"] == "Група 2.1: 20:00-23:00"
+
+
+@pytest.mark.parametrize(("hour", "status"), [(9, "ON"), (13, "OFF"), (14, "ON")])
+def test_my_naftogaz_planned_outage_is_off_only_during_the_interval(hour, status):
+    interval = {"from_time": "13:00", "to_time": "14:00", "naftogaz": {"group": "1.1"}}
+    planned = {"type": "PLANNED_OUTAGE", "date": "2026-12-24", "intervals": [interval]}
+
+    result = build_my_naftogaz_status(planned, "1.1", now=datetime(2026, 12, 24, hour, 0))
+
+    assert result["status"] == status
+    assert result["has_outage"] is (status == "OFF")
+    assert result["intervals"] == [interval]
 
 
 def test_my_naftogaz_status_ignores_expired_group_schedule_interval():

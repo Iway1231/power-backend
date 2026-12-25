@@ -46,6 +46,8 @@ GET /api/v1/mobile/home?operator=loe&city=Шкло&street=1-го%20Травня&
 
 `/mobile/home` returns `schema_version`, `updated_at`, `overall_status`, `primary`, and `sections`. Each section contains `id`, `label`, `operator`, `has_outage`, `status`, `title`, `subtitle`, `details`, `date`, `outages`, `intervals`, `source_available`, and `source`.
 
+`status` and `has_outage` describe the current moment, in `/my-status` too. Later outages of the day are in `outages` and `intervals`, and the ones in progress are in `active_intervals`.
+
 When the electricity source has no data, `/mobile/home` still returns `200` with the other sections: the electricity section has `status` `UNKNOWN`, `has_outage` `null`, and `source_available` `false`. The other two endpoints tell a missing schedule from a failure:
 
 - The channel was read and has no schedule for today yet: `/my-status` returns `200` with `status` `UNKNOWN`, `has_outage` `null`, `date` `null`, and `source_available` `false`. `/status` returns `503` with the code `schedule_not_published`; it stays an error because the installed app replaces its cached schedule with any `200` answer and would then show that no outages were found.
@@ -53,7 +55,7 @@ When the electricity source has no data, `/mobile/home` still returns `200` with
 
 In `/status`, each entry of `groups` has a `status`: `OFF` (outages are listed), `ON` (the schedule shows no outages), or `UNKNOWN` (the group could not be read from the schedule image, so its `outages` are empty). `/my-status` returns `has_outage` `null` for an `UNKNOWN` group.
 
-A group whose hours were read only in part has `incomplete` `true`: the listed outages are correct, but there may be more, so do not show the rest of the day as having power. `/my-status` then adds `incomplete` `true` while listed outages remain, and returns `UNKNOWN` after them. The mark disappears when a later channel post names the group or cancels all limits.
+A group whose hours were read only in part has `incomplete` `true`: the listed outages are correct, but there may be more, so do not show the rest of the day as having power. `/my-status` then returns `OFF` during a listed outage and `UNKNOWN` at any other time, with `incomplete` `true` while listed outages remain. The mark disappears when a later channel post names the group or cancels all limits.
 
 ## Error Contract
 

@@ -420,7 +420,7 @@ def test_only_named_places_of_a_partly_affected_group_are_off(channel, city, str
     status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=NO_OUTAGES)
 
     mine = api.build_my_naftogaz_status(
-        status, "1.2", now=local(f"{DAY}T12:55"), city=city, street=street, building="1"
+        status, "1.2", now=local(f"{DAY}T13:05"), city=city, street=street, building="1"
     )
 
     assert mine["status"] == expected
@@ -508,8 +508,8 @@ def test_groups_that_were_not_read_are_unknown(channel):
 def test_emergency_is_shown_for_a_group_that_was_not_read(channel):
     status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=PARTLY_READ)
 
-    mine = api.build_my_naftogaz_status(status, "1.2", now=local(f"{DAY}T12:55"))
-    assert (mine["status"], mine["outages"]) == ("OFF", ["13:00-14:00"])
+    assert my_status(status, "1.2", "12:55") == ("UNKNOWN", ["13:00-14:00"])
+    assert my_status(status, "1.2", "13:05") == ("OFF", ["13:00-14:00"])
 
 
 def test_text_post_tells_the_state_of_the_groups_it_names(channel):
@@ -629,7 +629,8 @@ def test_emergency_on_a_day_without_outages(channel):
     status = channel([IMAGE_POST, EMERGENCY_POST], "12:55", ocr=NO_OUTAGES)
 
     assert (status["type"], status["date"]) == ("DAILY_STATUS", DAY)
-    assert my_status(status, "1.1", "12:55") == ("OFF", ["13:00-14:00"])
+    assert my_status(status, "1.1", "12:55") == ("ON", ["13:00-14:00"])
+    assert my_status(status, "1.1", "13:05") == ("OFF", ["13:00-14:00"])
     assert my_status(status, "1.1", "14:05") == ("ON", [])
     assert my_status(status, "3.1", "12:55") == ("ON", [])
 
@@ -651,6 +652,7 @@ def test_emergency_without_a_schedule_leaves_other_groups_on(channel):
     status = channel([EMERGENCY_POST], "12:55")
 
     assert status["type"] == "PLANNED_OUTAGE"
-    assert my_status(status, "1.1", "12:55")[0] == "OFF"
+    assert my_status(status, "1.1", "12:55")[0] == "ON"
+    assert my_status(status, "1.1", "13:05")[0] == "OFF"
     assert my_status(status, "3.1", "12:55")[0] == "ON"
     assert my_status(status, "1.1", "14:05")[0] == "ON"
