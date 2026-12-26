@@ -237,7 +237,6 @@ NAFTOGAZ_ADDRESSES = [
         "type": "street",
         "city": "Новояворівськ",
         "name": "Лісова",
-        "area": "Житловий масив К-4",
         "buildings": None,
     },
     {"group": "3.1", "type": "settlement", "name": "Стадники", "buildings": None},
@@ -393,7 +392,6 @@ NAFTOGAZ_ADDRESSES = [
         "type": "street",
         "city": "Новояворівськ",
         "name": "Лісова",
-        "area": "Житловий масив К1",
         "buildings": None,
     },
     {

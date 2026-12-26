@@ -22,7 +22,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
 - `/status/tomorrow` and `tomorrow` of a Lvivoblenergo address give the schedule of the next day, so the app can remind about an outage at midnight.
-- `area` tells apart the two streets named Лісова, in К-4 and К1.
 - Documentation in Ukrainian: API reference, architecture, and setup and operation.
 
 ### Fixed
