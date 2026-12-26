@@ -120,7 +120,9 @@ async def test_wrong_group_is_still_reported_without_a_schedule(channel, client)
 @pytest.mark.parametrize("days_ahead", [-1, 1])
 async def test_schedule_of_another_day(channel, client, monkeypatch, days_ahead):
     day = (api._current_local_datetime() + timedelta(days=days_ahead)).date().isoformat()
-    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path: ocr_result(day))
+    monkeypatch.setattr(
+        api, "extract_schedule_from_image", lambda _path, _published: ocr_result(day)
+    )
     channel["posts"] = [image_post()]
     await api.refresh_power_status_once()
 
@@ -131,7 +133,9 @@ async def test_published_schedule_replaces_the_pending_answer(channel, client, m
     channel["posts"] = [text_post()]
     await api.refresh_power_status_once()
     monkeypatch.setattr(
-        api, "extract_schedule_from_image", lambda _path: ocr_result(api.current_status_date())
+        api,
+        "extract_schedule_from_image",
+        lambda _path, _published: ocr_result(api.current_status_date()),
     )
     channel["posts"] = [image_post(), text_post()]
     await api.refresh_power_status_once()
@@ -160,13 +164,15 @@ async def test_page_without_posts_is_a_failure(client):
 
 
 async def test_recent_image_that_was_not_read_is_a_failure(channel, client, monkeypatch):
-    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path: None)
+    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path, _published: None)
     channel["posts"] = [image_post()]
     await check_failure(client)
 
 
 async def test_recent_image_without_a_date_is_a_failure(channel, client, monkeypatch):
-    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path: ocr_result(None))
+    monkeypatch.setattr(
+        api, "extract_schedule_from_image", lambda _path, _published: ocr_result(None)
+    )
     channel["posts"] = [image_post()]
     await check_failure(client)
 
@@ -177,7 +183,7 @@ async def test_recent_schedule_text_that_was_not_understood_is_a_failure(channel
 
 
 async def test_old_posts_that_were_not_understood_do_not_matter(channel, client, monkeypatch):
-    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path: None)
+    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path, _published: None)
     channel["posts"] = [text_post("Новий графік у незнайомому вигляді", 2), image_post(2)]
     await api.refresh_power_status_once()
 

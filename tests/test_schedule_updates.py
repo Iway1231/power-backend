@@ -347,7 +347,7 @@ def channel(monkeypatch, tmp_path):
             api, "fetch_latest_posts", lambda limit=20: asyncio.sleep(0, result=posts)
         )
 
-        def recognize(_path):
+        def recognize(_path, _published):
             if isinstance(ocr, Exception):
                 raise ocr
             return ocr

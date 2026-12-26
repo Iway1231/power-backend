@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import tempfile
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -32,12 +33,20 @@ REREAD_SCALES = (3, 4)
 HOURS_BRIGHTNESS = (20, 170)
 HOURS_SCALE = 3
 
+# Every schedule so far was published on its own day or the day before.
+SCHEDULE_MAX_DAYS_AHEAD = 2
+
+# Minutes that schedules use. 23:59 is the end of the day.
+SCHEDULE_MINUTES = ("00", "30", "59")
+
 # For counting the lines with hours on a card. Black hours stand under a grey
-# heading. In the other layout the heading and the hours are equally dark, and
-# both are to the right of the group number.
+# heading, and the group number is on a bright blue square above both. In the
+# other layout the heading and the hours are equally dark, and both are to the
+# right of a dark blue square.
 BLACK_LIMIT = 100
 DARK_LIMIT = 150
 GROUP_NUMBER_WIDTH = 0.18
+NUMBER_SQUARE_MIN_HEIGHT = 0.2  # Of the card height.
 LINE_MIN_PIXELS = 8
 LINE_HEIGHT = (0.04, 0.15)  # Of the card height. The square with the number is higher.
 
@@ -110,7 +119,10 @@ TIME_RE = re.compile(
 # ======================================================
 
 
-def extract_schedule_from_image(image_path: str) -> Optional[dict]:
+def extract_schedule_from_image(
+    image_path: str, published: Optional[date] = None
+) -> Optional[dict]:
+    """Read a schedule. ``published`` is the local day of its post, to check the date."""
     img = cv2.imread(image_path)
     if img is None:
         return None
@@ -172,7 +184,7 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
         if notice_day:
             return _no_outages_result(notice_day)
 
-    date = extract_date_strict(img)
+    schedule_date = extract_date_strict(img, published)
     groups = restore_rows(groups)
     unread = [group for group in GROUP_ORDER if group not in groups]
     if groups and unread:
@@ -180,13 +192,13 @@ def extract_schedule_from_image(image_path: str) -> Optional[dict]:
     if incomplete:
         logger.warning("Schedule groups were read only in part: %s", ", ".join(incomplete))
 
-    date_confidence = 1.0 if date else 0.0
+    date_confidence = 1.0 if schedule_date else 0.0
     groups_confidence = 0.9 if groups else 0.5
 
     return {
         "groups": groups,
         "incomplete": incomplete,
-        "date": date,
+        "date": schedule_date,
         "confidence": {
             "date": date_confidence,
             "groups": groups_confidence,
@@ -276,7 +288,12 @@ def find_poster(page_text: str) -> Optional[str]:
 # ======================================================
 
 
-def extract_date_strict(img: np.ndarray) -> Optional[str]:
+def extract_date_strict(img: np.ndarray, published: Optional[date] = None) -> Optional[str]:
+    """Read the date of the schedule.
+
+    When the day of the post is known, a date that does not fit it counts as
+    misread, and the next way of reading is tried.
+    """
     h, w, _ = img.shape
     candidates = []
     crops = []
@@ -318,10 +335,26 @@ def extract_date_strict(img: np.ndarray) -> Optional[str]:
         if not match:
             continue
 
-        d, m, y = map(int, match.groups())
-        if 1 <= d <= 31 and 1 <= m <= 12 and 2020 <= y <= 2030:
-            return f"{y:04d}-{m:02d}-{d:02d}"
+        day = _schedule_day(*map(int, match.groups()), published)
+        if day:
+            return day.isoformat()
+        logger.warning("Ignoring the schedule date %s", match.group())
 
+    return None
+
+
+def _schedule_day(day: int, month: int, year: int, published: Optional[date]) -> Optional[date]:
+    if published is None:
+        try:
+            return date(year, month, day) if 2020 <= year <= 2030 else None
+        except ValueError:
+            return None
+
+    # The year is not compared: around New Year the picture may still have the old one.
+    for days in range(SCHEDULE_MAX_DAYS_AHEAD + 1):
+        possible = published + timedelta(days=days)
+        if (possible.day, possible.month) == (day, month):
+            return possible
     return None
 
 
@@ -381,7 +414,10 @@ def ocr_tiles(tiles: List[np.ndarray], scale: int = 2, lang: str = "ukr+eng") ->
 
 def is_doubtful_text(text: str) -> bool:
     """Return whether a tile seems to contain a time range that was misread."""
-    if "немає" in text and not extract_intervals(text):
+    found = extract_intervals(text)
+    if "немає" in text and not found:
+        return True
+    if overlapping(found):
         return True
 
     for line in text.splitlines():
@@ -397,11 +433,19 @@ def is_doubtful_text(text: str) -> bool:
 def count_hour_lines(tile: np.ndarray) -> int:
     """Count printed lines with hours, to notice a line that OCR skipped completely."""
     brightness = tile.max(axis=2)
-    lines = _count_text_lines(brightness < BLACK_LIMIT)
-    if lines:
-        return lines
-    text_part = brightness[:, int(GROUP_NUMBER_WIDTH * tile.shape[1]) :]
+    number_width = int(GROUP_NUMBER_WIDTH * tile.shape[1])
+    if not _has_dark_square(brightness[:, :number_width]):
+        lines = _count_text_lines(brightness < BLACK_LIMIT)
+        if lines:
+            return lines
+    text_part = brightness[:, number_width:]
     return max(0, _count_text_lines(text_part < DARK_LIMIT) - 1)  # Without the heading.
+
+
+def _has_dark_square(number_part: np.ndarray) -> bool:
+    """Return whether the group number is on a dark square, next to the heading."""
+    rows = (number_part < BLACK_LIMIT).mean(axis=1) > 0.3
+    return bool(rows.mean() >= NUMBER_SQUARE_MIN_HEIGHT)
 
 
 def _count_text_lines(ink: np.ndarray) -> int:
@@ -432,6 +476,15 @@ def shows_power_on(tile: np.ndarray, text: str) -> bool:
 def has_usual_minutes(interval: str) -> bool:
     """Schedules use round minutes, and 23:59 for the end of the day."""
     return all(time == "23:59" or int(time.split(":")[1]) % 5 == 0 for time in interval.split("-"))
+
+
+def overlapping(intervals: List[str]) -> List[str]:
+    """Return the intervals that overlap another one, so at least one is misread."""
+    return [
+        one
+        for one in intervals
+        if any(one != other and one[:5] < other[6:] and other[:5] < one[6:] for other in intervals)
+    ]
 
 
 def reread_doubtful_tiles(
@@ -466,7 +519,8 @@ def reread_doubtful_tiles(
         new_texts = ocr_tiles([tiles[index] for index in doubtful], scale)
         unresolved = []
         for index, new_text in zip(doubtful, new_texts, strict=True):
-            reliable = {i for i in extract_intervals(texts[index]) if has_usual_minutes(i)}
+            read = extract_intervals(texts[index])
+            reliable = {i for i in read if has_usual_minutes(i)} - set(overlapping(read))
             intervals = set(extract_intervals(new_text))
             says_something = intervals or POWER_ON_RE.search(new_text)
             is_clean = not has_unread_hours(new_text, lines[index])
@@ -488,12 +542,14 @@ def keep_only_hours(tile: np.ndarray) -> np.ndarray:
 def reread_suspicious_hours(
     tiles: List[np.ndarray], texts: List[str], lines: Optional[List[int]] = None
 ) -> List[str]:
-    """Read some tiles again without the heading, which can garble the first hours.
+    """Read tiles with suspicious hours again, first without the heading, which can garble them.
 
     These are tiles that are still doubtful and tiles where an interval differs
     from another group's interval only in its start or only in its end, such as
-    08:00-13:00 next to 08:00-12:00. That can be correct, so the new reading is
-    used only when it consists of hours that other groups have too.
+    08:00-13:00 next to 08:00-12:00. So are tiles with a time that no other
+    group has, or with minutes that schedules do not use. All that can be correct,
+    so the new reading is used only when it consists of hours that other groups
+    have too.
     """
     lines = lines or [0] * len(tiles)
     hours = [set(extract_intervals(text)) for text in texts]
@@ -506,10 +562,17 @@ def reread_suspicious_hours(
     ]
 
     def is_suspicious(index: int) -> bool:
-        return has_unread_hours(texts[index], lines[index]) or any(
-            (own[:5] == known[:5]) != (own[6:] == known[6:])
-            for own in hours[index] - others[index]
-            for known in others[index]
+        known_times = {time for known in others[index] for time in known.split("-")}
+        own_times = {time for own in hours[index] for time in own.split("-")}
+        return (
+            has_unread_hours(texts[index], lines[index])
+            or not own_times <= known_times
+            or any(time[3:] not in SCHEDULE_MINUTES for time in own_times)
+            or any(
+                (own[:5] == known[:5]) != (own[6:] == known[6:])
+                for own in hours[index] - others[index]
+                for known in others[index]
+            )
         )
 
     suspicious = [index for index in range(len(texts)) if is_suspicious(index)]
@@ -517,15 +580,30 @@ def reread_suspicious_hours(
         return texts
 
     result = list(texts)
-    new_texts = ocr_tiles([keep_only_hours(tiles[index]) for index in suspicious], HOURS_SCALE)
-    for index, new_text in zip(suspicious, new_texts, strict=True):
-        intervals = set(extract_intervals(new_text))
-        if (
-            not has_unread_hours(new_text, lines[index])
-            and len(intervals) >= max(1, len(hours[index]))
-            and hours[index] & others[index] <= intervals <= others[index] | hours[index]
-        ):
-            result[index] = new_text
+
+    def read_again(indexes: List[int], again: List[np.ndarray], scale: int) -> List[int]:
+        """Use the plausible new readings and return the tiles without one."""
+        rejected = []
+        for index, new_text in zip(indexes, ocr_tiles(again, scale), strict=True):
+            intervals = set(extract_intervals(new_text))
+            if (
+                not has_unread_hours(new_text, lines[index])
+                and len(intervals) >= max(1, len(hours[index]))
+                and hours[index] & others[index] <= intervals <= others[index] | hours[index]
+            ):
+                result[index] = new_text
+            else:
+                rejected.append(index)
+        return rejected
+
+    rejected = read_again(
+        suspicious, [keep_only_hours(tiles[index]) for index in suspicious], HOURS_SCALE
+    )
+    # Grey hours can get lost together with the heading, so try the whole tile too.
+    # Doubtful tiles were already read at this scale.
+    remaining = [index for index in rejected if not has_unread_hours(texts[index], lines[index])]
+    if remaining:
+        read_again(remaining, [tiles[index] for index in remaining], REREAD_SCALES[-1])
     return result
 
 

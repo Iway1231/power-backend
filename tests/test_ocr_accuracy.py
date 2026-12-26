@@ -53,6 +53,16 @@ def test_every_card_is_found_despite_uneven_margins(post):
     assert [ocr.count_hour_lines(tile) for tile in tiles] == expected
 
 
+def test_lines_are_counted_next_to_a_dark_number_square():
+    # On this design the square, the heading, and the hours are equally dark.
+    tile = np.full((100, 330, 3), 220, dtype=np.uint8)
+    tile[12:42, 14:44] = (90, 46, 36)
+    for top in (14, 27, 40):
+        tile[top : top + 9, 65:180:4] = 40
+
+    assert ocr.count_hour_lines(tile) == 2
+
+
 def test_scaled_tile_does_not_depend_on_the_cpu():
     # Tesseract can read a word differently when a single pixel changes. The
     # server's old CPU and the CPUs that run these tests have to give the same.
@@ -154,7 +164,7 @@ def test_unrelated_image_is_not_read_again(monkeypatch):
 
 
 def reread_first_tile(monkeypatch, own, others, new_text):
-    calls = fake_readings(monkeypatch, {ocr.HOURS_SCALE: new_text})
+    calls = fake_readings(monkeypatch, {ocr.HOURS_SCALE: new_text, 4: new_text})
     texts = ocr.reread_suspicious_hours(TILES, [own, others])
     return ocr.extract_intervals(texts[0]), calls
 
@@ -188,6 +198,44 @@ def test_garbled_line_is_repaired_only_without_losing_hours(monkeypatch):
 
 
 def test_different_hours_are_not_read_again(monkeypatch):
-    _, calls = reread_first_tile(monkeypatch, "з 08:00 по 12:00", "з 12:00 по 16:00", "")
+    calls = fake_readings(monkeypatch, {})
+    around = "з 08:00 по 12:00\nз 16:00 по 20:00"
+    texts = [around, "з 12:00 по 16:00", around]
 
+    assert ocr.reread_suspicious_hours(TILES[:1] * 3, texts) == texts
     assert calls == []
+
+
+def test_time_that_no_other_group_has_is_read_again(monkeypatch):
+    hours, _ = reread_first_tile(
+        monkeypatch,
+        "з 08:00 по 12:00\nз 18:30 по 20:00",
+        "з 08:00 по 12:00\nз 16:30 по 20:00",
+        "з 08:00 по 12:00\nз 16:30 по 20:00",
+    )
+
+    assert hours == ["08:00-12:00", "16:30-20:00"]
+
+
+def test_overlapping_hours_are_doubtful():
+    text = "електроенергії немає\nз 01:00 по 18:00\nз 04:00 по 07:30\n"
+
+    assert ocr.is_doubtful_text(text)
+    assert not ocr.is_doubtful_text("з 04:00 по 08:00\nз 08:00 по 12:00\n")
+
+
+def test_overlapping_hours_are_replaced_by_a_clean_reading(monkeypatch):
+    fake_readings(monkeypatch, {3: CLEAN})
+    overlapping = "електроенергії немає\nз 03:00 по 23:59\nз 12:00 по 16:00\n"
+
+    assert ocr.reread_doubtful_tiles(TILES, [CLEAN, overlapping]) == [CLEAN, CLEAN]
+
+
+def test_whole_tile_is_read_when_hours_alone_are_lost(monkeypatch):
+    others = "з 16:30 по 20:00"
+    calls = fake_readings(monkeypatch, {ocr.HOURS_SCALE: "", 4: others})
+
+    texts = ocr.reread_suspicious_hours(TILES, ["з 18:30 по 20:00", others])
+
+    assert ocr.extract_intervals(texts[0]) == ["16:30-20:00"]
+    assert [scale for _, scale in calls] == [ocr.HOURS_SCALE, 4]
