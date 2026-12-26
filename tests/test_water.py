@@ -433,7 +433,7 @@ OPEN_ENDED = "Через аварію до усунення пошкоджень
 
 def test_outage_without_an_end_outlives_midnight(before_the_outage):
     assert _parts(OPEN_ENDED, "2026-12-25T23:00") == [("12-25", None, None, True)]
-    assert _parts(OPEN_ENDED, "2026-12-26T09:00") == [("12-26", "00:00", None, True)]
+    assert _parts(OPEN_ENDED, "2026-12-26T09:00") == [("12-26", None, None, True)]
     # After a day nobody knows, and after three it is forgotten.
     assert _parts(OPEN_ENDED, "2026-12-26T12:00") == [("12-26", None, None, None)]
     assert _parts(OPEN_ENDED, "2026-12-28T12:00") == []

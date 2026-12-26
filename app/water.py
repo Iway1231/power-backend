@@ -473,10 +473,12 @@ def _daily_notices(notice: dict, now: datetime) -> list[dict]:
         for day in days:
             is_first = day == start.date()
             part = {**notice, **whole, "date": day.isoformat(), "periods": []}
-            if not is_first:
+            if not is_first and (end is not None or notice.get("from_time")):
                 part.update(from_time="00:00", since=None)
+            elif not is_first:
+                part["since"] = "00:00"  # The start was not announced.
             if end is None and not is_first and now >= start + OPEN_ENDED_SURE:
-                part.update(from_time=None, open_ended=False)
+                part.update(from_time=None, since=None, open_ended=False)
             if end is not None:
                 part["to_time"] = f"{end:%H:%M}" if end.date() == day else "23:59"
                 if is_first and notice.get("from_time"):
