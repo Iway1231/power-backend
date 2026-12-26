@@ -36,3 +36,5 @@ def configure_logging(level: str = "INFO", log_format: str = "console") -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level)
+    # At INFO httpx writes full URLs, which hold the address that a user looked up.
+    logging.getLogger("httpx").setLevel(max(logging.WARNING, root.level))

@@ -296,7 +296,8 @@ NAFTOGAZ_ADDRESSES = [
         "type": "street",
         "city": "Новояворівськ",
         "name": "Ю. Липи",
-        "buildings": ["2", "4", "8", "9", "10", "11", "12", "14"],
+        # "8-12" in the operator's list; building 9 is named in group 3.1.
+        "buildings": ["2", "4", "8", "10", "11", "12", "14"],
     },
     {
         "group": "4.1",

@@ -1,12 +1,22 @@
 import logging
+from typing import Optional
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from app import config
 from app.http_retry import get_with_retry
 
 logger = logging.getLogger(__name__)
+
+
+def own_text_element(message: Tag) -> Optional[Tag]:
+    """Return the text of the post itself.
+
+    A post that answers another one starts with a quote of it, and the quote
+    has the same class as the text.
+    """
+    return message.select_one(".tgme_widget_message_text:not(.js-message_reply_text)")
 
 
 async def fetch_latest_posts(limit: int = 20) -> list[dict]:
@@ -30,7 +40,7 @@ async def fetch_latest_posts(limit: int = 20) -> list[dict]:
     posts = []
 
     for msg in messages[:limit]:
-        text_el = msg.select_one(".tgme_widget_message_text")
+        text_el = own_text_element(msg)
         img_el = msg.select_one("a.tgme_widget_message_photo_wrap")
         date_el = msg.select_one("time[datetime]")
 

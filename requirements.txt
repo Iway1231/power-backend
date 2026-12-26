@@ -2,7 +2,8 @@ fastapi==0.139.0
 uvicorn==0.40.0
 httpx==0.28.1
 feedparser==6.0.12
-pillow==12.3.0
+pillow==13.0.0; python_version >= "3.11"
+pillow==12.3.0; python_version < "3.11"
 pytesseract==0.3.13
 python-dateutil==2.9.0.post0
 beautifulsoup4==4.15.0

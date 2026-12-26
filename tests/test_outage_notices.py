@@ -11,6 +11,7 @@ from app import api, ocr, telegram_html
 from app.config import GROUP_ORDER
 from app.ocr import extract_schedule_from_image
 from app.outage_notices import build_notices, day_outages, parse_event
+from app.water import fetch_water_posts
 
 __all__ = ["channel"]
 
@@ -415,3 +416,107 @@ def test_post_text_keeps_its_lines(monkeypatch):
     parsed = asyncio.run(telegram_html.fetch_latest_posts())[0]
 
     assert parsed["lines"] == "17.09.2026\nвул. Зелена"
+
+
+async def test_answer_to_a_post_is_read_without_its_quote(monkeypatch):
+    page = (
+        '<div class="tgme_widget_message" data-post="nya_merezhi/2">'
+        '<a class="tgme_widget_message_reply" href="https://t.me/nya_merezhi/1">'
+        '<div class="tgme_widget_message_text js-message_reply_text">Аварійне відключення</div></a>'
+        '<div class="tgme_widget_message_text js-message_text">Електропостачання відновлено</div>'
+        '<time datetime="2026-09-11T06:41:01+00:00"></time></div>'
+    )
+
+    async def respond(*_args, **_kwargs):
+        return type("Response", (), {"text": page})()
+
+    monkeypatch.setattr(telegram_html, "get_with_retry", respond)
+    monkeypatch.setattr("app.water.get_with_retry", respond)
+
+    for posts in (await telegram_html.fetch_latest_posts(), await fetch_water_posts()):
+        assert [post["text"] for post in posts] == ["Електропостачання відновлено"]
+
+
+REPAIR_ON = (
+    "У зв’язку з ремонтними роботами {} буде тимчасово припинено електропостачання "
+    "таких споживачів:\nс. Старичі"
+)
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"),
+    [
+        (
+            "З 28 по 30 грудня з 09:00 до 17:00",
+            [(f"12-{day}T09:00", f"12-{day}T17:00") for day in (28, 29, 30)],
+        ),
+        (
+            "28.12.2026-30.12.2026 з 9:00 до 17:00",
+            [(f"12-{day}T09:00", f"12-{day}T17:00") for day in (28, 29, 30)],
+        ),
+        (
+            "28 та 29 грудня з 09:00 до 17:00",
+            [(f"12-{day}T09:00", f"12-{day}T17:00") for day in (28, 29)],
+        ),
+        (
+            "з 30 грудня по 2 січня з 09:00 до 17:00",
+            [(f"{day}T09:00", f"{day}T17:00") for day in ("12-30", "12-31", "01-01", "01-02")],
+        ),
+        ("з 09:00 28 грудня до 17:00 30 грудня", [("12-28T09:00", "12-30T17:00")]),
+        ("28 грудня з 22:00 до 06:00 29 грудня", [("12-28T22:00", "12-29T06:00")]),
+    ],
+)
+def test_repair_for_several_days(days, expected):
+    event = parse_event(REPAIR_ON.format(days), at("2026-12-25T12:00"))
+
+    assert times(event) == expected
+    assert not event["end_estimated"]
+
+
+HOURS_FOR_A_GROUP = "Електроенергії немає з 13:00 по 15:00 24.12.2026 для груп 3.1"
+
+
+def test_hours_in_a_text_are_added_to_the_schedule(channel):
+    status = channel([IMAGE_POST, post(540, "11:00", HOURS_FOR_A_GROUP)], "12:00")
+
+    assert status["type"] == "GROUP_SCHEDULE"
+    assert my_status(status, "3.1", "14:00")[0] == "OFF"
+    assert my_status(status, "2.1", "10:00") == ("OFF", ["08:00-12:00"])
+    assert my_status(status, "1.1", "14:00") == ("ON", ["16:00-20:00"])
+
+
+@pytest.mark.parametrize("refreshed_before", [False, True])
+def test_hours_for_nobody_do_not_replace_the_schedule(channel, refreshed_before):
+    text = post(540, "11:00", "Електроенергії немає з 13:00 по 15:00 24.12.2026")
+    if refreshed_before:
+        channel([IMAGE_POST], "11:00")
+    else:
+        # The schedule wins also when its image is read later than the text.
+        assert channel([text], "11:00")["type"] == "HOURLY_SCHEDULE"
+    status = channel([IMAGE_POST, text], "12:00")
+
+    assert status["type"] == "GROUP_SCHEDULE"
+    assert my_status(status, "2.1", "10:00") == ("OFF", ["08:00-12:00"])
+
+
+def test_hours_with_power_are_not_an_outage():
+    text = "Електроенергія є з 08:00 по 12:00, електроенергії немає з 12:00 по 16:00, група 2.1"
+
+    assert times(parse_event(text, at("2026-12-24T07:00"))) == [("12-24T12:00", "12-24T16:00")]
+
+
+def test_schedule_of_tomorrow_is_available_without_one_for_today(channel):
+    published = {**IMAGE_POST, "published_at": "2026-12-24T18:00:00+00:00"}
+    tomorrow = "2026-12-25"
+    channel([published], "21:00", ocr={**SCHEDULE, "date": tomorrow})
+
+    answer = asyncio.run(api.get_tomorrow_power_status())
+
+    assert answer["date"] == tomorrow
+    assert answer["status"].groups["2.1"].outages == ["08:00-12:00"]
+
+
+def test_schedule_of_tomorrow_that_is_not_published(channel):
+    channel([IMAGE_POST], "12:00")
+
+    assert asyncio.run(api.get_tomorrow_power_status()) == {"date": "2026-12-25", "status": None}

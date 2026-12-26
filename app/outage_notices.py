@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 from app.address_matching import extract_address_targets, extract_entity_targets
 from app.group_directory import list_naftogaz_addresses
 from app.parser import extract_partial_groups, extract_planned_groups, outage_intervals
+from app.post_periods import find_continuous_period, find_day_spans
 from app.schedule_updates import is_schedule_related
 
 EMERGENCY = "emergency"
@@ -33,11 +34,6 @@ ASSUMED_DURATION = timedelta(hours=3)
 MAX_DAYS_AHEAD = 21
 
 _MONTHS = "січня лютого березня квітня травня червня липня серпня вересня жовтня листопада грудня"
-_MONTH_NUMBERS = {name: number for number, name in enumerate(_MONTHS.split(), 1)}
-_DATE = re.compile(
-    r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(20\d{2}|\d{2})(?!\d)"
-    rf"|(?<!\d)(\d{{1,2}})\s+({'|'.join(_MONTH_NUMBERS)})(?:\s+(20\d{{2}}))?",
-)
 _RELATIVE_DAY = re.compile(r"\b(сьогодні|завтра)\b")
 _CLOCK = r"(\d{1,2})[:.](\d{2})(?!\d|\.\d)"
 _RANGE = re.compile(
@@ -56,6 +52,9 @@ _NO_POWER = re.compile(
     r"|буд(?:е|уть)\s+(?:тимчасово\s+)?відключен|відключен\w*\s+споживачів|тимчасов\w+\s+відключен"
     r"|електропостачання\s+(?:\w+\s+){0,3}припинен|ліквідаці\w\s+аварі\w+"
 )
+# "Електроенергії немає з 08:00 по 12:00": an outage only if the post says for whom.
+_NO_POWER_HOURS = re.compile(r"електроенергії\s+(?:не\s*має|не\s+буде)")
+_POWER_HOURS = re.compile(rf"електроенергія\s+є\s+з\s+{_CLOCK}\s*(?:до|по|-|–|—)\s*{_CLOCK}")
 _ONLY_POSSIBLE = re.compile(r"можлив\w+\s+(?:\w+\s+)?відключен")
 _PLANNED = re.compile(
     r"припинен\w*\s+(?:\w+\s+)?електропостачання|електропостачання\s+(?:\w+\s+){0,3}припинен"
@@ -74,7 +73,7 @@ _NOT_YET = re.compile(r"\bбуде\s+(?:\w+\s+)?відновлен|орієнт�
 
 _REASON_END = (
     r"(?=\s*(?:,?\s*(?:завтра|сьогодні)\b|\(?\d{1,2}[.:]\d{2}|\d{1,2}\s+(?:"
-    + "|".join(_MONTH_NUMBERS)
+    + "|".join(_MONTHS.split())
     + r")|[,-]?\s*з\s+\d|,?\s*о\s+\d|,?\s*(?:вимушено\s+|тимчасово\s+)?буд(?:е|уть)\b"
     r"|,?\s*(?:в|у)\s+більшості|запроваджу|проводит|введено|сталося|відбулося|є\s+необхідн|\n|(?<!\bм)(?<!\bс)[.!;⚡](?:\s|\ufe0f|$)|$))"
 )
@@ -115,11 +114,17 @@ def parse_event(text: str, published_at: datetime) -> Optional[dict]:
         return None
     if _RESTORED.search(lowered) and not _NOT_YET.search(lowered):
         return {"type": "restored", "groups": extract_planned_groups(text)}
-    if not _NO_POWER.search(lowered) or _ONLY_POSSIBLE.search(lowered):
+    is_known_wording = bool(_NO_POWER.search(lowered))
+    if not is_known_wording and not _NO_POWER_HOURS.search(lowered):
+        return None
+    if _ONLY_POSSIBLE.search(lowered):
         return None
 
-    slots, known_end = _slots(lowered, published_at)
+    slots, known_end = _slots(_POWER_HOURS.sub(" ", lowered), published_at)
     if not slots:
+        return None
+    scope = _scope(text)
+    if not is_known_wording and scope["scope"] not in (SCOPE_GROUPS, SCOPE_PLACES):
         return None
     if _ACCIDENT.search(lowered):
         kind = EMERGENCY
@@ -134,7 +139,7 @@ def parse_event(text: str, published_at: datetime) -> Optional[dict]:
         "slots": [[start.isoformat(), end.isoformat()] for start, end in slots],
         "end_estimated": known_end is not True,
         "end_known": known_end is not None,
-        **_scope(text),
+        **scope,
     }
 
 
@@ -253,40 +258,22 @@ def _at(day: date, hour: str, minute: str, tz) -> Optional[datetime]:
     return datetime.combine(day, time(hours, minutes), tz)
 
 
-def _days(text: str, published: datetime) -> Optional[List[Tuple[int, date]]]:
-    """Days named in the text with their positions."""
+def _days(text: str, published: datetime) -> Optional[List[Tuple[int, Tuple[date, ...]]]]:
+    """Days named in the text with their positions; a range names several at once."""
     today = published.date()
+    spans = find_day_spans(text, today)
     days = []
-    for match in _DATE.finditer(text):
-        day, month, year, text_day, month_name, text_year = match.groups()
-        try:
-            if day:
-                value = date(
-                    int(year) if len(year) == 4 else 2000 + int(year), int(month), int(day)
-                )
-            elif text_year:
-                value = date(int(text_year), _MONTH_NUMBERS[month_name], int(text_day))
-            else:
-                # Without a year it is the nearest such day.
-                value = min(
-                    (
-                        date(today.year + shift, _MONTH_NUMBERS[month_name], int(text_day))
-                        for shift in (-1, 0, 1)
-                    ),
-                    key=lambda candidate: abs(candidate - today),
-                )
-        except ValueError:
-            continue
-        days.append((match.start(), value))
-    is_dated = bool(days)
-    days = [item for item in days if -1 <= (item[1] - today).days <= MAX_DAYS_AHEAD]
+    for span in spans:
+        near = tuple(day for day in span.days if -1 <= (day - today).days <= MAX_DAYS_AHEAD)
+        if near:
+            days.append((span.start, near))
     if not days:
         days = [
-            (match.start(), today + timedelta(days=match.group(1) == "завтра"))
+            (match.start(), (today + timedelta(days=match.group(1) == "завтра"),))
             for match in _RELATIVE_DAY.finditer(text)
         ]
     # A post that names only past days is not about now.
-    return None if is_dated and not days else days
+    return None if spans and not days else days
 
 
 def _slots(
@@ -299,32 +286,36 @@ def _slots(
         return [], None
     tz = published.tzinfo
 
-    def day_at(position: int) -> date:
-        before = [day for start, day in days if start < position]
-        return before[-1] if before else days[0][1] if days else published.date()
+    period = find_continuous_period(text, published.date())
+    if period and -1 <= (period[0].date() - published.date()).days <= MAX_DAYS_AHEAD:
+        return [(period[0].replace(tzinfo=tz), period[1].replace(tzinfo=tz))], True
+
+    def days_at(position: int) -> Tuple[date, ...]:
+        before = [named for start, named in days if start < position]
+        return before[-1] if before else days[0][1] if days else (published.date(),)
 
     ranges = list(_RANGE.finditer(text))
     slots = []
     for match in ranges:
-        day = day_at(match.start())
-        start, end = _at(day, *match.group(1, 2), tz), _at(day, *match.group(3, 4), tz)
-        if start is None or end is None:
-            continue
-        if end <= start:
-            end += timedelta(days=1)
-        if (start, end) not in slots:
-            slots.append((start, end))
+        for day in days_at(match.start()):
+            start, end = _at(day, *match.group(1, 2), tz), _at(day, *match.group(3, 4), tz)
+            if start is None or end is None:
+                continue
+            if end <= start:
+                end += timedelta(days=1)
+            if (start, end) not in slots:
+                slots.append((start, end))
     if ranges:
         return slots, True
 
     start_match = _START.search(text)
     start = published
     if start_match:
-        day = day_at(start_match.start())
+        day = days_at(start_match.start())[0]
         start = _at(day, *start_match.groups(), tz)
         if start is None:
             return [], None
-    elif days and days[0][1] > published.date():
+    elif days and days[0][1][0] > published.date():
         # Works on another day without hours: nothing can be shown for certain.
         return [], None
 

@@ -2,7 +2,9 @@ import asyncio
 import logging
 import re
 import time
+from datetime import date as Date
 from datetime import datetime, timedelta
+from datetime import time as Time
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,7 +15,9 @@ from fastapi import APIRouter
 from app import config
 from app.http_retry import get_with_retry
 from app.image_loader import download_image
+from app.post_periods import find_continuous_period, find_day_spans
 from app.redis_store import RedisStore, stable_key
+from app.telegram_html import own_text_element
 from app.water_locations import app_locations
 from app.water_ocr import read_water_notice
 
@@ -32,13 +36,21 @@ _recognition_tasks: dict[str, asyncio.Task] = {}
 _recognition_retry_at: dict[str, float] = {}
 
 # Used to work out the status, not part of the API response.
-INTERNAL_FIELDS = {"since", "open_ended", "published_at"}
-NOTICES_KEY = "water:notices:v1"
+INTERNAL_FIELDS = {"since", "open_ended", "published_at", "periods"}
+NOTICES_KEY = "water:notices:v2"
 # The refresh runs every 5 minutes. Keep the last good result through a few
 # failed refreshes instead of reporting an unknown status between them.
 NOTICES_TTL_SECONDS = 30 * 60
 # Works without Redis too: (time.monotonic() when it expires, notices).
 _memory_notices: Optional[tuple[float, list[dict]]] = None
+
+# Hours like 22:00-06:00 end on the next day. Anything longer is a misread or
+# an end that is already over.
+MAX_OVERNIGHT = timedelta(hours=16)
+# An outage "until the accident is repaired" is taken as going on for a day.
+# Then nobody knows, because the channel does not always report the repair.
+OPEN_ENDED_SURE = timedelta(days=1)
+OPEN_ENDED_MAX = timedelta(days=3)
 
 MONTHS = {
     "січня": 1,
@@ -100,7 +112,7 @@ async def fetch_water_posts(limit: int = 20) -> list[dict]:
     posts = []
 
     for message in soup.select("div.tgme_widget_message")[:limit]:
-        text_element = message.select_one(".tgme_widget_message_text")
+        text_element = own_text_element(message)
         date_element = message.select_one("time[datetime]")
         images = [
             match.group(1)
@@ -129,13 +141,17 @@ def parse_water_outage(
     if not text or not OUTAGE_RE.search(text):
         return None
 
-    date = extract_water_date(text, published_at)
+    periods = extract_water_periods(text, published_at)
+    date = periods[0][0][:10] if periods else extract_water_date(text, published_at)
     if not date:
         # A misread date on a picture must not silently become today.
         if from_image and not re.search(r"сьогодні", text, re.IGNORECASE):
             return None
         date = published_date(published_at)
-    from_time, to_time = extract_water_times(text)
+    if periods:
+        from_time, to_time = _clock(periods[0][0]), _clock(periods[-1][1])
+    else:
+        from_time, to_time = extract_water_times(text)
     explicit_interval = re.search(
         r"(?:з|із)\s*\d{1,2}:\d{2}\s*(?:до|по|-|–|—)\s*\d{1,2}:\d{2}",
         _without_supply_schedule(text),
@@ -169,7 +185,53 @@ def parse_water_outage(
         "since": since,
         "open_ended": open_ended,
         "published_at": published_at,
+        "periods": periods,
     }
+
+
+def extract_water_periods(text: str, published_at: Optional[str] = None) -> list[list[str]]:
+    """Return [start, end] of every outage in a notice that covers several days.
+
+    The list is empty for a notice about a single day, whose date and hours
+    are read separately.
+    """
+    text = _without_supply_schedule(text)
+    published = _local_datetime(published_at)
+    today = published.date() if published else None
+    period = find_continuous_period(text, today)
+    if period:
+        return [[period[0].isoformat(), period[1].isoformat()]]
+
+    days = next((span.days for span in find_day_spans(text, today) if len(span.days) > 1), ())
+    if not days:
+        return []
+    from_time, to_time = extract_water_times(text)
+    if from_time and to_time:
+        periods = [_period_on(day, from_time, to_time) for day in days]
+        return [[start.isoformat(), end.isoformat()] for start, end in filter(None, periods)]
+    if from_time or to_time:
+        # "з 26 по 28 грудня, з 10:00": it is not said whether every day ends.
+        return []
+    # Without hours the water is off all the time.
+    end = datetime.combine(days[-1], Time()) + timedelta(days=1)
+    return [[datetime.combine(days[0], Time()).isoformat(), end.isoformat()]]
+
+
+def _period_on(day: Date, from_time: str, to_time: str) -> Optional[tuple[datetime, datetime]]:
+    """Return the hours as moments; an earlier end is on the next day."""
+    start = datetime.combine(day, Time.fromisoformat(from_time))
+    # The channel writes the end of the day as 24:00 or 23:59.
+    if to_time == "23:59":
+        return start, datetime.combine(day, Time()) + timedelta(days=1)
+    end = datetime.combine(day, Time.fromisoformat(to_time))
+    if end <= start:
+        end += timedelta(days=1)
+    return (start, end) if end - start <= MAX_OVERNIGHT or end.date() == day else None
+
+
+def _clock(moment: str) -> str:
+    """The time of a moment; midnight is the end of the day before."""
+    return "23:59" if moment[11:16] == "00:00" else moment[11:16]
 
 
 def extract_water_date(text: str, published_at: Optional[str] = None) -> Optional[str]:
@@ -245,7 +307,7 @@ def extract_water_times(text: str) -> tuple[Optional[str], Optional[str]]:
         re.IGNORECASE,
     )
     if interval:
-        return normalize_time(interval.group(1)), normalize_time(interval.group(2))
+        return normalize_time(interval.group(1)), _normalize_end(interval.group(2))
 
     start = re.search(r"\b(?:з|із|о)\s*(\d{1,2}:\d{2})", text, re.IGNORECASE)
     restoration = re.search(
@@ -255,8 +317,13 @@ def extract_water_times(text: str) -> tuple[Optional[str], Optional[str]]:
     ) or re.search(r"\bдо\s+(\d{1,2}:\d{2})", text, re.IGNORECASE)
     return (
         normalize_time(start.group(1)) if start else None,
-        normalize_time(restoration.group(1)) if restoration else None,
+        _normalize_end(restoration.group(1)) if restoration else None,
     )
+
+
+def _normalize_end(value: str) -> Optional[str]:
+    """Midnight as an end is the end of the same day, written like in schedules."""
+    return "23:59" if value in ("24:00", "00:00", "0:00") else normalize_time(value)
 
 
 def normalize_time(value: str) -> Optional[str]:
@@ -359,35 +426,96 @@ def _now() -> datetime:
         return datetime.now()
 
 
-def is_water_outage_active(outage: dict, now: Optional[datetime] = None) -> bool:
-    now = now or _now()
-    date = outage.get("date")
-    to_time = outage.get("to_time") or "23:59"
+def _notice_periods(notice: dict) -> list[tuple[datetime, Optional[datetime]]]:
+    """Return when the notice has no water; the end is None if it is not known."""
+    if notice.get("periods"):
+        return [
+            (datetime.fromisoformat(start), datetime.fromisoformat(end))
+            for start, end in notice["periods"]
+        ]
     try:
-        ends_at = datetime.fromisoformat(f"{date}T{to_time}:00")
-    except (TypeError, ValueError):
+        day = Date.fromisoformat(notice["date"])
+        from_time = notice.get("from_time") or notice.get("since")
+        if from_time and notice.get("to_time"):
+            period = _period_on(day, from_time, notice["to_time"])
+            return [period] if period else []
+        if from_time:
+            return [(datetime.combine(day, Time.fromisoformat(from_time)), None)]
+    except (KeyError, TypeError, ValueError):
+        pass
+    return []
+
+
+def _daily_notices(notice: dict, now: datetime) -> list[dict]:
+    """Split a notice into days: the app shows hours of a single date.
+
+    ``starts_at`` and ``ends_at`` hold the whole outage, so that the first day
+    of a longer one does not look like its end.
+    """
+    parts = []
+    for start, end in _notice_periods(notice):
+        open_ended = end is None and bool(notice.get("open_ended"))
+        whole = {
+            "starts_at": start.isoformat() if notice.get("from_time") else None,
+            "ends_at": end.isoformat() if end else None,
+        }
+        if end is None:
+            days = [start.date()]
+            # Without an end, it goes on from midnight if it was not repaired.
+            if open_ended and start.date() < now.date() and now < start + OPEN_ENDED_MAX:
+                days = [now.date()]
+        else:
+            last = (end - timedelta(microseconds=1)).date()
+            days = [
+                start.date() + timedelta(days=shift)
+                for shift in range((last - start.date()).days + 1)
+            ]
+        for day in days:
+            is_first = day == start.date()
+            part = {**notice, **whole, "date": day.isoformat(), "periods": []}
+            if not is_first and (end is not None or notice.get("from_time")):
+                part.update(from_time="00:00", since=None)
+            elif not is_first:
+                part["since"] = "00:00"  # The start was not announced.
+            if end is None and not is_first and now >= start + OPEN_ENDED_SURE:
+                part.update(from_time=None, since=None, open_ended=False)
+            if end is not None:
+                part["to_time"] = f"{end:%H:%M}" if end.date() == day else "23:59"
+                if is_first and notice.get("from_time"):
+                    part["from_time"] = f"{start:%H:%M}"
+            parts.append(part)
+    # Hours that say too little, such as "tomorrow until 17:00", are kept as they are.
+    return parts or [{**notice, "starts_at": None, "ends_at": None}]
+
+
+def is_water_outage_active(outage: dict, now: Optional[datetime] = None) -> bool:
+    """Return whether the outage is going on or still ahead."""
+    now = now or _now()
+    periods = _notice_periods(outage)
+    if periods:
+        start, end = periods[-1]
+        if end is not None:
+            return end > now
+        if outage.get("open_ended"):
+            return now < start + OPEN_ENDED_MAX
+    if outage.get("from_time") and outage.get("to_time"):
+        return False  # The end is before the start.
+    try:
+        ends_at = datetime.fromisoformat(f"{outage.get('date')}T{outage.get('to_time') or '23:59'}")
+    except ValueError:
         return True
-    return ends_at >= now
+    return ends_at + timedelta(minutes=not outage.get("to_time")) > now
 
 
 def is_water_outage_currently_active(outage: dict, now: Optional[datetime] = None) -> bool:
     """Return whether a valid water outage is active at the supplied moment."""
-    date = outage.get("date")
-    from_time = outage.get("from_time") or outage.get("since")
-    to_time = outage.get("to_time") or ("23:59" if outage.get("open_ended") else None)
-    if not date or not from_time or not to_time:
-        return False
-
-    try:
-        starts_at = datetime.fromisoformat(f"{date}T{from_time}:00")
-        ends_at = datetime.fromisoformat(f"{date}T{to_time}:00")
-    except (TypeError, ValueError):
-        return False
-
-    if ends_at <= starts_at:
-        return False
-    current = now or _now()
-    return starts_at <= current < ends_at
+    now = now or _now()
+    for start, end in _notice_periods(outage):
+        if end is None and outage.get("open_ended"):
+            end = start + OPEN_ENDED_SURE
+        if end is not None and start <= now < end:
+            return True
+    return False
 
 
 def build_water_status(notices: list[dict]) -> dict:
@@ -399,8 +527,9 @@ def build_water_status(notices: list[dict]) -> dict:
     This runs on every request, so an outage starts and ends on time even
     between refreshes.
     """
+    now = _now()
     relevant = []
-    for notice in notices:
+    for notice in [part for item in notices for part in _daily_notices(item, now)]:
         if not is_water_outage_active(notice):
             continue
         starts = notice.get("from_time") or notice.get("since")
@@ -611,10 +740,19 @@ def collect_notices(posts: list[dict], recognized: dict[str, list[dict]]) -> lis
 def _is_ended_by(notice: dict, text: str, published_at: Optional[str]) -> bool:
     """Return whether a "supply restored" post is about this notice."""
     published = _local_datetime(published_at)
-    if published is None or notice["date"] != published.date().isoformat():
+    if published is None:
         return False
-    if (notice.get("from_time") or "00:00") > published.strftime("%H:%M"):
-        return False  # It has not started yet.
+    periods = _notice_periods(notice)
+    if len(periods) > 1:
+        return False  # Repairs with hours for several days go on tomorrow.
+    if periods:
+        start, end = periods[0]
+        until = end or start + OPEN_ENDED_MAX
+        is_same_day = start.date() == published.date()
+        if published < start or not (is_same_day or published <= until):
+            return False
+    elif notice["date"] != published.date().isoformat():
+        return False
     village = re.search(r"\bс\.\s*(\w{4})", text, re.IGNORECASE)
     if village and notice["locations"]:
         return village.group(1).casefold() in " ".join(notice["locations"]).casefold()

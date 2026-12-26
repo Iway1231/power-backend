@@ -33,7 +33,10 @@ _cached_at = 0.0
 
 
 async def fetch_loe_schedule() -> dict:
-    """Return the schedule of today or, until it is published, of tomorrow."""
+    """Return the schedule of today or, until it is published, of tomorrow.
+
+    ``tomorrow`` holds tomorrow's schedule when it is published besides today's.
+    """
     global _cached_schedule, _cached_at
 
     now = time.time()
@@ -57,6 +60,7 @@ async def fetch_loe_schedule() -> dict:
             schedules.append(parse_loe_item(response.json()))
 
     schedule = select_loe_schedule(schedules)
+    schedule = {**schedule, "tomorrow": _next_day_schedule(schedules, schedule["date"])}
     _cached_schedule = schedule
     _cached_at = now
     return dict(schedule)
@@ -81,6 +85,16 @@ def select_loe_schedule(schedules: list[dict], now: Optional[datetime] = None) -
             if schedule["date"] == day.isoformat() and schedule["groups"]:
                 return schedule
     return parse_loe_schedule("")
+
+
+def _next_day_schedule(schedules: list[dict], day: Optional[str]) -> Optional[dict]:
+    if day is None:
+        return None
+    next_day = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    for schedule in schedules:
+        if schedule["date"] == next_day and schedule["groups"]:
+            return {"date": next_day, "groups": schedule["groups"]}
+    return None
 
 
 def parse_loe_schedule(html: str) -> dict:
