@@ -789,6 +789,7 @@ def build_mobile_section(
         "intervals": status.get("intervals") or [],
         "active_intervals": status.get("active_intervals") or [],
         "notices": status.get("notices") or [],
+        "tomorrow": status.get("tomorrow"),
         "source_available": source_available,
         "source": status,
     }
@@ -1141,11 +1142,19 @@ def apply_loe_schedule(status: dict, schedule: dict, now: Optional[datetime] = N
             "outages": planned_intervals,
             "intervals": planned_intervals,
             "active_intervals": active_intervals,
+            "tomorrow": _loe_tomorrow(schedule.get("tomorrow"), group),
             "schedule_source": schedule.get("source_url"),
             "schedule_updated_at": schedule.get("updated_at"),
         }
     )
     return status
+
+
+def _loe_tomorrow(schedule: Optional[dict], group: Optional[str]) -> Optional[dict]:
+    """The hours of the group in tomorrow's schedule, or None if they are not known."""
+    if not schedule or group not in schedule["groups"]:
+        return None
+    return {"date": schedule["date"], "outages": schedule["groups"][group]}
 
 
 def is_loe_interval_active(
@@ -1194,6 +1203,17 @@ async def get_power_status():
         status_code=503,
         detail="Power status is temporarily unavailable",
     )
+
+
+@router.get("/status/tomorrow", tags=["outages"])
+async def get_tomorrow_power_status():
+    """Tomorrow's schedule, so that reminders of an outage at midnight can be set.
+
+    It is separate from ``/status``, which answers 503 while there is no
+    schedule for today, even if tomorrow's is already published.
+    """
+    tomorrow = (_current_local_datetime().date() + timedelta(days=1)).isoformat()
+    return {"date": tomorrow, "status": await load_dated_status(tomorrow)}
 
 
 async def get_cached_power_status() -> Optional[PowerStatus]:
@@ -1448,8 +1468,12 @@ async def save_dated_status(parsed: dict, published_at: Optional[str]) -> bool:
 
     candidate = _status_record_payload(parsed, published_at)
     existing = await load_dated_record(status_date)
-    if existing is not None and not _should_replace_publication(
-        existing.get("published_at"), published_at
+    if (
+        existing is not None
+        and not (
+            _is_full_schedule(parsed) and not _is_full_schedule(_record_status(existing) or parsed)
+        )
+        and not _should_replace_publication(existing.get("published_at"), published_at)
     ):
         # The same posts can give a better result once the image is recognized
         # or an emergency outage is over, but an older source never wins.
@@ -1509,6 +1533,11 @@ def _has_usable_text_schedule(parsed: dict) -> bool:
         return True
     groups = parsed.get("groups") or {}
     return bool(groups) and all(isinstance(value, dict) for value in groups.values())
+
+
+def _is_full_schedule(parsed: dict) -> bool:
+    """Hours from a text without groups ("немає з 08:00 по 12:00") are not a schedule."""
+    return parsed.get("type") != "HOURLY_SCHEDULE"
 
 
 def _stored_base(record: Optional[dict]) -> Optional[dict]:
@@ -1683,7 +1712,11 @@ async def _read_channel(report: RecognitionReport):
         stored = _stored_base(await load_dated_record(status_date))
         if stored and (
             base is None
-            or _should_replace_publication(base["published_at"], stored["published_at"])
+            or (_is_full_schedule(stored["status"]) and not _is_full_schedule(base["status"]))
+            or (
+                _is_full_schedule(stored["status"]) == _is_full_schedule(base["status"])
+                and _should_replace_publication(base["published_at"], stored["published_at"])
+            )
         ):
             base = stored
         composed = compose_day_status(
@@ -1709,7 +1742,13 @@ async def _read_channel(report: RecognitionReport):
         if status_date is None:
             return None
         previous = bases.get(status_date)
-        if previous is not None and not _should_replace_publication(
+        # Hours that do not say for whom never hide the schedule of the groups.
+        if previous is not None and _is_full_schedule(previous["status"]) != _is_full_schedule(
+            parsed
+        ):
+            if _is_full_schedule(previous["status"]):
+                return None
+        elif previous is not None and not _should_replace_publication(
             previous["published_at"], published_at
         ):
             return None

@@ -197,11 +197,12 @@ def clear_loe_cache() -> None:
 
 
 def get_loe_cache_status(now: Optional[float] = None) -> dict:
+    """Describe the cache without the parameters: they tell which streets were looked up."""
     now = time.time() if now is None else now
     entries = []
     expired_count = 0
 
-    for (path, params), (cached_at, data) in _LOE_CACHE.items():
+    for (path, _params), (cached_at, data) in _LOE_CACHE.items():
         ttl_seconds = get_loe_cache_ttl(path, data)
         age_seconds = max(0, int(now - cached_at))
         expires_in_seconds = max(0, int(ttl_seconds - age_seconds))
@@ -211,7 +212,6 @@ def get_loe_cache_status(now: Optional[float] = None) -> dict:
         entries.append(
             {
                 "path": path,
-                "params": dict(params),
                 "age_seconds": age_seconds,
                 "expires_in_seconds": expires_in_seconds,
                 "items": len(data.get("hydra:member", [])) if isinstance(data, dict) else None,

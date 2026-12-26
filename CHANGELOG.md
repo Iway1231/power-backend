@@ -21,9 +21,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/status` tells in `change` when and why a post changed or cancelled the schedule.
 - `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
+- `/status/tomorrow` and `tomorrow` of a Lvivoblenergo address give the schedule of the next day, so the app can remind about an outage at midnight.
 - Documentation in Ukrainian: API reference, architecture, and setup and operation.
 
 ### Fixed
+
+- Water outages at night, until 24:00, and for several days are no longer lost, and an outage without an end no longer disappears at midnight.
+- Repairs for several days are shown on every day, not only on the last one.
+- A post that answers another post is read by its own text, not by the quote.
+- Hours in a text post no longer replace the schedule of all groups.
+- Ю. Липи 9 belongs only to group 3.1.
+- Logs and `/cache/status` no longer tell which addresses were looked up.
 
 - A repair notice that lists several streets or buildings no longer loses all but the first or covers a whole street, and dates like "25.09.26" or "9 грудня" and two sets of hours are read.
 - The water status no longer becomes unknown between refreshes or without Redis, and follows Kyiv time in a UTC container.

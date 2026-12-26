@@ -1,8 +1,13 @@
+import logging
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from app.api import get_app_bootstrap, get_app_config, get_cache_status, get_health
+from app.group_directory import list_naftogaz_addresses
 from app.loe_api import clear_loe_cache, get_loe_cache_status, set_cached_loe_collection
+from app.logging_config import configure_logging
 
 
 @pytest.fixture
@@ -37,7 +42,6 @@ def test_loe_cache_status():
         "entries": [
             {
                 "path": "pw_cities",
-                "params": {"pagination": "false"},
                 "age_seconds": 30,
                 "expires_in_seconds": 86370,
                 "items": 2,
@@ -91,3 +95,26 @@ def test_api_v1_app_bootstrap_route(client):
 
     assert response.status_code == 200
     assert response.json()["naftogaz_groups"][0]["id"] == "1.1"
+
+
+def test_logs_do_not_keep_the_addresses_that_users_look_up():
+    root = logging.getLogger()
+    before = root.handlers[:], root.level
+    try:
+        configure_logging("INFO", "json")
+        assert not logging.getLogger("httpx").isEnabledFor(logging.INFO)
+    finally:
+        root.handlers[:], level = before
+        root.setLevel(level)
+    dockerfile = Path(__file__).parents[1] / "Dockerfile"
+    assert '"--no-access-log"' in dockerfile.read_text(encoding="utf-8")
+
+
+def test_a_building_belongs_to_one_group():
+    groups = {}
+    for address in list_naftogaz_addresses():
+        for building in address["buildings"] or []:
+            key = (address["city"], address["name"], building)
+            groups.setdefault(key, set()).add(address["group"])
+
+    assert {key: found for key, found in groups.items() if len(found) > 1} == {}

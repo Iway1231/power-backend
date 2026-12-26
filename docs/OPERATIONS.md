@@ -125,6 +125,8 @@ docker compose logs --tail 100 api
 | `/status` дає `503` з кодом `schedule_not_published` | Нормально: графіка на сьогодні немає |
 | `/status` дає `503` з кодом `http_error` | Канал недоступний або допис не зрозуміло |
 
+Журнал не містить адрес, які шукають користувачі, та їхніх IP: журнал доступу `uvicorn` вимкнено, а застосунок пише лише шлях, код і тривалість запиту. Compose зберігає до 30 МБ журналу API.
+
 Корисні рядки журналу: `Power status refresh finished`, `OCR finished in`, `Schedule post … was not understood`, `Schedule groups could not be read`, `Redis operation unavailable`.
 
 ## Оновлення

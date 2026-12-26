@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
+from app.api import apply_loe_schedule, build_mobile_home_response
 from app.loe_schedule import (
     clear_loe_schedule_cache,
     fetch_loe_schedule,
@@ -95,3 +96,27 @@ async def test_fetch_loe_schedule_reads_both_items_once(monkeypatch):
     assert first == second
     assert first["groups"]["1.2"] == ["17:00-20:00"]
     assert requested == ["/api/menu_items/238", "/api/menu_items/256"]
+
+
+async def test_schedule_of_tomorrow_comes_with_the_one_of_today(monkeypatch):
+    today = datetime.now(ZoneInfo("Europe/Kyiv"))
+    tomorrow = today + timedelta(days=1)
+
+    def handler(request):
+        day = today if request.url.path.endswith("/238") else tomorrow
+        html = PUBLISHED_ITEM["rawHtml"].replace("23.12.2026", day.strftime("%d.%m.%Y"))
+        return httpx.Response(200, json={**PUBLISHED_ITEM, "rawHtml": html})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.loe_schedule.httpx.AsyncClient", lambda **_kwargs: client)
+    clear_loe_schedule_cache()
+    try:
+        schedule = await fetch_loe_schedule()
+    finally:
+        clear_loe_schedule_cache()
+
+    expected = {"date": tomorrow.date().isoformat(), "outages": ["17:00-20:00"]}
+    status = apply_loe_schedule({"loe": {"gpv": "1.2"}}, schedule)
+    assert status["date"] == today.date().isoformat()
+    assert build_mobile_home_response(status)["sections"][0]["tomorrow"] == expected
+    assert apply_loe_schedule({"loe": {"gpv": "9.9"}}, schedule)["tomorrow"] is None

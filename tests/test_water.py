@@ -343,3 +343,127 @@ async def test_status_stays_known_without_redis_and_follows_the_clock(monkeypatc
 
     monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 16, 1))
     assert (await get_water_status())["type"] == "WATER_STATUS"
+
+
+def _parts(text, now, published_at="2026-12-25T10:00:00+02:00"):
+    """The answer for one post at a moment: date, hours and whether the water is off."""
+    notices = water.collect_notices([{"text": text, "published_at": published_at}], {})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(water, "_now", lambda: datetime.fromisoformat(now))
+        return [
+            (item["date"][5:], item["from_time"], item["to_time"], item["has_outage"])
+            for item in build_water_status(notices)["notices"]
+        ]
+
+
+@pytest.fixture
+def before_the_outage(monkeypatch):
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 25, 11, 0))
+
+
+OFF_TEXT = "буде тимчасово припинено водопостачання у с. Стадники."
+
+
+@pytest.mark.parametrize(
+    "hours", ["26 грудня з 22:00 до 06:00", "з 22:00 26 грудня до 06:00 27 грудня"]
+)
+def test_night_outage_is_split_at_midnight(before_the_outage, hours):
+    text = f"{hours} {OFF_TEXT}"
+    evening, morning = ("12-26", "22:00", "23:59"), ("12-27", "00:00", "06:00")
+
+    assert _parts(text, "2026-12-26T15:00") == [(*evening, False), (*morning, False)]
+    assert _parts(text, "2026-12-26T23:59:30") == [(*evening, True), (*morning, False)]
+    assert _parts(text, "2026-12-27T03:00") == [(*morning, True)]
+    assert _parts(text, "2026-12-27T06:00") == []
+
+
+def test_every_part_tells_the_whole_outage(before_the_outage, monkeypatch):
+    text = f"26 грудня з 22:00 до 06:00 {OFF_TEXT}"
+    notices = water.collect_notices(
+        [{"text": text, "published_at": "2026-12-25T10:00:00+02:00"}], {}
+    )
+    status = build_water_status(notices)
+
+    assert not water.INTERNAL_FIELDS & set().union(*status["notices"])
+    for part in status["notices"]:
+        assert (part["starts_at"], part["ends_at"]) == (
+            "2026-12-26T22:00:00",
+            "2026-12-27T06:00:00",
+        )
+
+
+@pytest.mark.parametrize("end", ["24:00", "00:00"])
+def test_outage_until_midnight(before_the_outage, end):
+    text = f"26 грудня з 20:00 до {end} {OFF_TEXT}"
+
+    assert _parts(text, "2026-12-26T21:00") == [("12-26", "20:00", "23:59", True)]
+    assert _parts(text, "2026-12-27T00:00") == []
+
+
+def test_outage_with_hours_for_several_days(before_the_outage):
+    text = f"З 26 по 28 грудня з 09:00 до 17:00 {OFF_TEXT}"
+
+    assert [part[0] for part in _parts(text, "2026-12-25T12:00")] == ["12-26", "12-27", "12-28"]
+    assert _parts(text, "2026-12-27T12:00") == [
+        ("12-27", "09:00", "17:00", True),
+        ("12-28", "09:00", "17:00", False),
+    ]
+    assert _parts(text, "2026-12-27T20:00") == [("12-28", "09:00", "17:00", False)]
+
+
+@pytest.mark.parametrize(
+    ("days", "first", "last"),
+    [
+        ("з 09:00 26 грудня до 17:00 28 грудня", "09:00", "17:00"),
+        ("З 26.12.2026 по 28.12.2026", "00:00", "23:59"),
+    ],
+)
+def test_outage_that_goes_on_for_days(before_the_outage, days, first, last):
+    text = f"{days} {OFF_TEXT}"
+
+    assert _parts(text, "2026-12-27T03:00") == [
+        ("12-27", "00:00", "23:59", True),
+        ("12-28", "00:00", last, False),
+    ]
+    assert _parts(text, "2026-12-25T12:00")[0] == ("12-26", first, "23:59", False)
+
+
+OPEN_ENDED = "Через аварію до усунення пошкоджень припинено водопостачання у с. Стадники."
+
+
+def test_outage_without_an_end_outlives_midnight(before_the_outage):
+    assert _parts(OPEN_ENDED, "2026-12-25T23:00") == [("12-25", None, None, True)]
+    assert _parts(OPEN_ENDED, "2026-12-26T09:00") == [("12-26", "00:00", None, True)]
+    # After a day nobody knows, and after three it is forgotten.
+    assert _parts(OPEN_ENDED, "2026-12-26T12:00") == [("12-26", None, None, None)]
+    assert _parts(OPEN_ENDED, "2026-12-28T12:00") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "is_over"),
+    [
+        (OPEN_ENDED, True),
+        (f"з 09:00 25 грудня до 17:00 28 грудня {OFF_TEXT}", True),
+        # Tomorrow's hours stay.
+        (f"З 25 по 28 грудня з 09:00 до 17:00 {OFF_TEXT}", False),
+        (f"27 грудня з 09:00 до 17:00 {OFF_TEXT}", False),
+    ],
+)
+def test_restoration_on_the_next_day(monkeypatch, text, is_over):
+    monkeypatch.setattr(water, "_now", lambda: datetime(2026, 12, 26, 9, 0))
+    posts = [
+        {"text": text, "published_at": "2026-12-25T10:00:00+02:00"},
+        {"text": "Водопостачання відновлено.", "published_at": "2026-12-26T08:00:00+02:00"},
+    ]
+
+    assert (water.collect_notices(posts, {}) == []) is is_over
+
+
+def test_building_numbers_are_not_days(before_the_outage):
+    text = f"26 грудня з 09:00 до 17:00 {OFF_TEXT} Адреси: Зелена 5, 7 та 12"
+
+    assert [part[0] for part in _parts(text, "2026-12-25T12:00")] == ["12-26"]
+
+
+def test_misread_hours_are_not_a_night_outage(before_the_outage):
+    assert _parts(f"26 грудня з 10:00 до 09:00 {OFF_TEXT}", "2026-12-26T12:00") == []
