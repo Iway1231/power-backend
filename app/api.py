@@ -227,11 +227,11 @@ def _remove_ocr_image(image_path: str) -> None:
         logger.warning("Failed to remove OCR image after processing")
 
 
-def _run_ocr_job(image_path: str) -> Optional[dict]:
+def _run_ocr_job(image_path: str, published: Optional[date] = None) -> Optional[dict]:
     """Run one already-admitted OCR job and own its resource lifecycle."""
     started = time.perf_counter()
     try:
-        return extract_schedule_from_image(image_path)
+        return extract_schedule_from_image(image_path, published)
     finally:
         _ocr_gate.release()
         _remove_ocr_image(image_path)
@@ -244,7 +244,9 @@ def _consume_ocr_worker_result(worker: asyncio.Task) -> None:
     worker.exception()
 
 
-async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
+async def extract_schedule_with_gate(
+    image_path: str, published: Optional[date] = None
+) -> Optional[dict]:
     """Run at most one OCR process while keeping cancellation safe.
 
     The synchronous worker owns the lock and cleanup. If the awaiting
@@ -257,7 +259,7 @@ async def extract_schedule_with_gate(image_path: str) -> Optional[dict]:
         return None
 
     try:
-        worker = asyncio.create_task(asyncio.to_thread(_run_ocr_job, image_path))
+        worker = asyncio.create_task(asyncio.to_thread(_run_ocr_job, image_path, published))
     except BaseException:
         _ocr_gate.release()
         _remove_ocr_image(image_path)
@@ -540,10 +542,11 @@ def _overall_confidence(conf) -> float:
     return 0.8
 
 
-def _ocr_cache_key(image_digest: str) -> str:
-    # The result depends only on the image bytes. Bump the version whenever
+def _ocr_cache_key(image_digest: str, published: Optional[date] = None) -> str:
+    # The result depends only on the image bytes and the day of the post, which
+    # the date on the image is compared with. Bump the version whenever
     # recognition changes, otherwise old results stay in use.
-    return f"ocr:v9:{image_digest}"
+    return f"ocr:v10:{image_digest}:{published or 'undated'}"
 
 
 def _image_digest(image_path: str) -> str:
@@ -569,9 +572,11 @@ def _is_cacheable_ocr_result(value: object) -> bool:
     return isinstance(value, dict) and isinstance(value.get("groups"), dict)
 
 
-async def _recognize_and_cache(image_path: str, cache_key: Optional[str]) -> Optional[dict]:
+async def _recognize_and_cache(
+    image_path: str, cache_key: Optional[str], published: Optional[date] = None
+) -> Optional[dict]:
     try:
-        ocr = await extract_schedule_with_gate(image_path)
+        ocr = await extract_schedule_with_gate(image_path, published)
     except Exception:
         if cache_key:
             _ocr_retry_at[cache_key] = time.monotonic() + OCR_FAILURE_RETRY_SECONDS
@@ -584,9 +589,11 @@ async def _recognize_and_cache(image_path: str, cache_key: Optional[str]) -> Opt
     return ocr
 
 
-async def recognize_image(image_path: str, cache_key: Optional[str]) -> Optional[dict]:
+async def recognize_image(
+    image_path: str, cache_key: Optional[str], published: Optional[date] = None
+) -> Optional[dict]:
     """Run OCR and keep its result even if the refresh times out meanwhile."""
-    task = asyncio.create_task(_recognize_and_cache(image_path, cache_key))
+    task = asyncio.create_task(_recognize_and_cache(image_path, cache_key, published))
     _ocr_tasks.add(task)
     task.add_done_callback(_ocr_tasks.discard)
     task.add_done_callback(_consume_ocr_worker_result)
@@ -1842,7 +1849,9 @@ async def _read_channel(report: RecognitionReport):
                 except OSError:
                     logger.warning("Could not hash OCR image %s", image_path, exc_info=True)
                     image_digest = None
-                cache_key = _ocr_cache_key(image_digest) if image_digest else None
+                posted = _published_local_datetime(post.get("published_at"))
+                published_day = posted.date() if posted else None
+                cache_key = _ocr_cache_key(image_digest, published_day) if image_digest else None
                 ocr = _ocr_memory_cache.get(cache_key) if cache_key else None
                 if ocr is None and cache_key:
                     cached_ocr = await _redis_store.get_json(cache_key)
@@ -1858,7 +1867,7 @@ async def _read_channel(report: RecognitionReport):
                     if cache_key and time.monotonic() < _ocr_retry_at.get(cache_key, 0):
                         logger.debug("Skipping an image that recently failed OCR")
                         continue
-                    ocr = await recognize_image(image_path, cache_key)
+                    ocr = await recognize_image(image_path, cache_key, published_day)
             finally:
                 _remove_ocr_image(image_path)
 

@@ -25,7 +25,7 @@ def read_with(monkeypatch, texts):
     monkeypatch.setattr(
         ocr, "ocr_tiles", lambda tiles, scale=2: texts if scale == 2 else [""] * len(tiles)
     )
-    monkeypatch.setattr(ocr, "extract_date_strict", lambda img: "2025-12-25")
+    monkeypatch.setattr(ocr, "extract_date_strict", lambda img, _published: "2025-12-25")
     monkeypatch.setattr(ocr, "detect_no_outages", lambda img: None)
     return ocr.extract_schedule_from_image(IMAGE)["groups"]
 

@@ -48,7 +48,7 @@ async def test_health_remains_available_during_slow_ocr(monkeypatch, tmp_path, t
     async def download(_url):
         return str(image_path)
 
-    def slow_ocr(_path):
+    def slow_ocr(_path, _published=None):
         started.set()
         release.wait(timeout=10)
         finished.set()
@@ -208,7 +208,7 @@ async def test_downloaded_image_is_removed_after_ocr(monkeypatch, tmp_path):
     monkeypatch.setattr(api._redis_store, "set_json", no_redis_set)
     monkeypatch.setattr(api, "fetch_latest_posts", posts)
     monkeypatch.setattr(api, "download_image", download)
-    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path: None)
+    monkeypatch.setattr(api, "extract_schedule_from_image", lambda _path, _published: None)
 
     assert await api.refresh_power_status_once() is False
 

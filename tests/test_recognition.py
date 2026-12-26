@@ -48,7 +48,7 @@ def channel(monkeypatch, tmp_path):
         image.write_bytes(url.encode())
         return str(image)
 
-    async def recognize(image_path, _cache_key):
+    async def recognize(image_path, _cache_key, _published):
         result = state["ocr"][image_path.replace("\\", "/").rsplit("/", 1)[1][:-4]]
         if callable(result):
             return await result()

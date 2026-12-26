@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The date on a schedule image is compared with the day of its post, so a misread date is read again instead of being used.
+- A line with hours that was skipped on a schedule of the new design is noticed.
+- Overlapping hours, unusual minutes, and times that no other group has are read again.
 - Water outages at night, until 24:00, and for several days are no longer lost, and an outage without an end no longer disappears at midnight.
 - Repairs for several days are shown on every day, not only on the last one.
 - A post that answers another post is read by its own text, not by the quote.

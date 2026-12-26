@@ -84,7 +84,7 @@ async def test_missing_ocr_date_is_not_saved_as_dated_status(monkeypatch, tmp_pa
     monkeypatch.setattr(
         api,
         "extract_schedule_with_gate",
-        lambda path: asyncio.sleep(
+        lambda path, _published: asyncio.sleep(
             0,
             result={
                 "groups": {"1.1": ["11:00-14:00"]},
@@ -148,7 +148,7 @@ async def test_ocr_cache_uses_image_digest_and_survives_redis_failure(monkeypatc
         path.write_bytes(content)
         return str(path)
 
-    async def extract(_path):
+    async def extract(_path, _published):
         nonlocal ocr_calls
         ocr_calls += 1
         return {
@@ -213,7 +213,7 @@ async def test_valid_status_is_saved_before_a_later_slow_ocr(monkeypatch):
         saved.set()
         return True
 
-    async def extract(_path):
+    async def extract(_path, _published):
         nonlocal ocr_calls
         ocr_calls += 1
         if ocr_calls == 2:

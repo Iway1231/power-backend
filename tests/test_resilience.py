@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from datetime import datetime
+from datetime import date, datetime
 
 import httpx
 import pytest
@@ -18,7 +18,14 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
         "fetch_latest_posts",
         lambda limit=20: asyncio.sleep(
             0,
-            result=[{"text": "", "image": "https://example.test/image.jpg"}],
+            # Already the last day of the year in Kyiv.
+            result=[
+                {
+                    "text": "",
+                    "image": "https://example.test/image.jpg",
+                    "published_at": "2098-12-30T23:30:00+00:00",
+                }
+            ],
         ),
     )
     monkeypatch.setattr(api, "download_image", lambda url: asyncio.sleep(0, result="image.jpg"))
@@ -26,7 +33,7 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
     monkeypatch.setattr(
         api,
         "extract_schedule_from_image",
-        lambda path: {
+        lambda path, _published: {
             "type": "GROUP_SCHEDULE",
             "date": "2099-01-01",
             "groups": {"1.1": {"status": "OFF", "outages": ["08:00-12:00"]}},
@@ -59,7 +66,7 @@ async def test_power_status_runs_ocr_outside_event_loop(monkeypatch):
     result = await api._fetch_power_status()
 
     assert result["type"] == "GROUP_SCHEDULE"
-    assert calls == [(api._run_ocr_job, ("image.jpg",))]
+    assert calls == [(api._run_ocr_job, ("image.jpg", date(2098, 12, 31)))]
 
 
 @pytest.mark.asyncio
@@ -106,16 +113,16 @@ async def test_cancelled_ocr_keeps_gate_until_worker_finishes(monkeypatch, tmp_p
     image_path = tmp_path / "ocr.jpg"
     image_path.write_bytes(b"image")
 
-    def slow_ocr(_path):
+    def slow_ocr(_path, _published=None):
         started.set()
         release.wait(timeout=30)
         return {"type": "GROUP_SCHEDULE", "groups": {}}
 
     run_ocr_job = api._run_ocr_job
 
-    def tracked_job(path):
+    def tracked_job(path, published):
         try:
-            return run_ocr_job(path)
+            return run_ocr_job(path, published)
         finally:
             finished.set()  # Only after the job has released the gate and removed the file.
 

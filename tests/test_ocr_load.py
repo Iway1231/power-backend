@@ -37,7 +37,7 @@ def one_image_post(monkeypatch, tmp_path):
 def count_ocr(monkeypatch, run):
     calls = []
 
-    def extract(path):
+    def extract(path, _published):
         calls.append(path)
         return run()
 
@@ -145,7 +145,7 @@ def test_full_page_is_read_only_without_a_clear_schedule(monkeypatch, found, ful
         ocr, "ocr_tiles", lambda tiles, scale=2: texts if scale == 2 else [""] * len(tiles)
     )
     monkeypatch.setattr(ocr, "detect_no_outages", lambda img: bool(reads.append(1)))
-    monkeypatch.setattr(ocr, "extract_date_strict", lambda img: "2026-01-18")
+    monkeypatch.setattr(ocr, "extract_date_strict", lambda img, _published: "2026-01-18")
 
     result = ocr.extract_schedule_from_image("tests/images/2026-01-18.jpg")
 
