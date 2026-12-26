@@ -118,3 +118,14 @@ def test_a_building_belongs_to_one_group():
             groups.setdefault(key, set()).add(address["group"])
 
     assert {key: found for key, found in groups.items() if len(found) > 1} == {}
+
+
+def test_a_street_in_several_groups_names_its_areas():
+    areas = {}
+    for address in list_naftogaz_addresses():
+        if address["type"] == "street" and address["buildings"] is None:
+            key = (address.get("city"), address["name"])
+            areas.setdefault(key, []).append(address.get("area"))
+
+    repeated = {key: found for key, found in areas.items() if len(found) > 1}
+    assert repeated == {("Новояворівськ", "Лісова"): ["Житловий масив К-4", "Житловий масив К1"]}

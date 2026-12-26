@@ -45,7 +45,7 @@ GROUP_CONSUMERS = {
         "вул. Січових Стрільців, 10, 12, 16/2А, 18; вул. Зелена, "
         "ж/м «Приміський садівник», «Криве озеро»."
     ),
-    "6.2": "ресторан «Соната», ж/м «Політраст», «Новояворівськводоканал» ВЗВ-2, «Тепловодосервіс ВЗВ-3».",
+    "6.2": "ресторан «Соната», ж/м «Польтраст», «Новояворівськводоканал» ВЗВ-2, «Тепловодосервіс ВЗВ-3».",
 }
 
 
@@ -237,6 +237,7 @@ NAFTOGAZ_ADDRESSES = [
         "type": "street",
         "city": "Новояворівськ",
         "name": "Лісова",
+        "area": "Житловий масив К-4",
         "buildings": None,
     },
     {"group": "3.1", "type": "settlement", "name": "Стадники", "buildings": None},
@@ -392,6 +393,7 @@ NAFTOGAZ_ADDRESSES = [
         "type": "street",
         "city": "Новояворівськ",
         "name": "Лісова",
+        "area": "Житловий масив К1",
         "buildings": None,
     },
     {
@@ -443,7 +445,7 @@ NAFTOGAZ_ADDRESSES = [
     },
     {"group": "6.1", "type": "residential_area", "name": "Криве озеро", "buildings": None},
     {"group": "6.2", "type": "facility", "name": "ресторан «Соната»", "buildings": None},
-    {"group": "6.2", "type": "residential_area", "name": "ж/м «Політраст»", "buildings": None},
+    {"group": "6.2", "type": "residential_area", "name": "ж/м «Польтраст»", "buildings": None},
     {"group": "6.2", "type": "facility", "name": "Новояворівськводоканал ВЗВ-2", "buildings": None},
     {"group": "6.2", "type": "facility", "name": "Тепловодосервіс ВЗВ-3", "buildings": None},
 ]

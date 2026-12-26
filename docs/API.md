@@ -400,7 +400,7 @@ GET /api/v1/loe/lookup?city=Шкло&street=1-го%20Травня&building=1
 ]
 ```
 
-`type`: `street`, `settlement` (населений пункт), `residential_area` (житловий масив), `industrial_zone` або `facility` (окремий об'єкт). `buildings: null` означає місце без поділу на будинки. `city` або `settlement` є лише там, де це потрібно.
+`type`: `street`, `settlement` (населений пункт), `residential_area` (житловий масив), `industrial_zone` або `facility` (окремий об'єкт). `buildings: null` означає місце без поділу на будинки. `city` або `settlement` є лише там, де це потрібно. `area` називає житловий масив, коли вулиця з такою назвою є в кількох групах: Лісова в К-4 це група `3.1`, а в К1 це `6.1`.
 
 `/naftogaz/groups` повертає ті самі адреси за групами: `[{ "id": "2.1", "name": "Група 2.1", "addresses": [] }]`. Довідник зберігається в коді, у файлі `app/group_directory.py`.
 

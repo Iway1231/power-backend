@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `/water/status` lists every current and upcoming water outage in `notices`, so an outage in one place no longer hides another. The existing fields are unchanged.
 
 - `/status/tomorrow` and `tomorrow` of a Lvivoblenergo address give the schedule of the next day, so the app can remind about an outage at midnight.
+- `area` tells apart the two streets named Лісова, in К-4 and К1.
 - Documentation in Ukrainian: API reference, architecture, and setup and operation.
 
 ### Fixed
@@ -31,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A post that answers another post is read by its own text, not by the quote.
 - Hours in a text post no longer replace the schedule of all groups.
 - Ю. Липи 9 belongs only to group 3.1.
+- «Польтраст» is spelled as in the operator's list.
 - Logs and `/cache/status` no longer tell which addresses were looked up.
 
 - A repair notice that lists several streets or buildings no longer loses all but the first or covers a whole street, and dates like "25.09.26" or "9 грудня" and two sets of hours are read.
