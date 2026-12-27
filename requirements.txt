@@ -1,5 +1,5 @@
 fastapi==0.139.0
-uvicorn==0.40.0
+uvicorn==0.54.0
 httpx==0.28.1
 feedparser==6.0.12
 pillow==13.0.0; python_version >= "3.11"
