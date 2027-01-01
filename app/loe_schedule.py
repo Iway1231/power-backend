@@ -67,6 +67,8 @@ async def fetch_loe_schedule() -> dict:
 
 
 def parse_loe_item(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("Unexpected Lvivoblenergo schedule response")
     schedule = parse_loe_schedule(item.get("rawHtml") or "")
     image_path = item.get("imageUrl")
     if image_path:

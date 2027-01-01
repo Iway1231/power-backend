@@ -54,3 +54,26 @@ async def test_does_not_retry_non_transient_status():
         await get_with_retry(request, retries=2, backoff_seconds=0)
 
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_long_retry_after_is_cut(monkeypatch):
+    request = httpx.Request("GET", "https://example.test")
+    answers = iter(
+        [
+            httpx.Response(503, request=request, headers={"Retry-After": "86400"}),
+            httpx.Response(200, request=request),
+        ]
+    )
+    pauses = []
+
+    async def send():
+        return next(answers)
+
+    async def sleep(seconds):
+        pauses.append(seconds)
+
+    monkeypatch.setattr("app.http_retry.asyncio.sleep", sleep)
+
+    assert (await get_with_retry(send, retries=1, backoff_seconds=0.5)).status_code == 200
+    assert pauses == [10.0]

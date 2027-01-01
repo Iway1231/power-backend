@@ -88,9 +88,12 @@ class RedisStore:
         async def operation(client):
             redis_key = self.key(key)
             count = await client.incr(redis_key)
-            if count == 1:
-                await client.expire(redis_key, max(1, window_seconds))
-            ttl = await client.ttl(redis_key)
+            ttl = -1 if count == 1 else await client.ttl(redis_key)
+            if ttl < 0:
+                # Also when the connection was lost before the lifetime of an earlier
+                # count was set: without it the client would stay blocked forever.
+                ttl = max(1, window_seconds)
+                await client.expire(redis_key, ttl)
             return int(count), max(1, int(ttl))
 
         return await self._run(operation)

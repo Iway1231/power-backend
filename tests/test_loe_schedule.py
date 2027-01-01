@@ -120,3 +120,9 @@ async def test_schedule_of_tomorrow_comes_with_the_one_of_today(monkeypatch):
     assert status["date"] == today.date().isoformat()
     assert build_mobile_home_response(status)["sections"][0]["tomorrow"] == expected
     assert apply_loe_schedule({"loe": {"gpv": "9.9"}}, schedule)["tomorrow"] is None
+
+
+def test_an_unexpected_schedule_answer_is_an_upstream_failure():
+    # /my-status catches ValueError and answers without the schedule.
+    with pytest.raises(ValueError):
+        parse_loe_item([])
