@@ -35,6 +35,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Hours in a text post no longer replace the schedule of all groups.
 - Ю. Липи 9 belongs only to group 3.1.
 - «Польтраст» is spelled as in the operator's list.
+- All unknown paths share one request limit, a limit never outlives its window, and old counters are removed without Redis too.
+- A long `Retry-After` of an upstream service no longer holds requests, and an unexpected answer of Lvivoblenergo no longer gives `500`.
 - Logs and `/cache/status` no longer tell which addresses were looked up.
 
 - A repair notice that lists several streets or buildings no longer loses all but the first or covers a whole street, and dates like "25.09.26" or "9 грудня" and two sets of hours are read.

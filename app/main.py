@@ -98,6 +98,13 @@ def create_app(settings: Settings = SETTINGS, start_background_refresh: bool = T
         requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
         excluded_paths={"/health", f"{API_V1_PREFIX}/health"},
+        known_paths=public_paths
+        | {
+            prefix + route.path
+            for routes in (router.routes, water_router.routes)
+            for route in routes
+            for prefix in ("", API_V1_PREFIX)
+        },
         redis_url=settings.redis_url,
         redis_key_prefix=settings.redis_key_prefix,
     )

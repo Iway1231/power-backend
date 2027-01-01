@@ -338,3 +338,10 @@ async def test_restart_uses_redis_without_extending_the_lifetime(monkeypatch):
     upstream.now += 101
     await fetch_loe_collection("pw_accounts", {})
     assert len(upstream.paths) == 2
+
+
+def test_find_named_item_ignores_a_blank_name():
+    items = [{"id": 1, "name": "Шкло"}]
+
+    assert find_named_item(items, " ") is None
+    assert find_named_item(items, ".") is None

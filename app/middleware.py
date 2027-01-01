@@ -125,6 +125,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         requests: int,
         window_seconds: int,
         excluded_paths: set[str] | None = None,
+        known_paths: set[str] | None = None,
         redis_url: str | None = None,
         redis_key_prefix: str = "power-backend",
     ):
@@ -132,7 +133,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.requests = requests
         self.window_seconds = window_seconds
         self.excluded_paths = excluded_paths or set()
+        self.known_paths = known_paths
         self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._next_cleanup = 0.0
         self._lock = threading.Lock()
         self._redis = RedisStore(redis_url, redis_key_prefix)
 
@@ -145,7 +148,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         client_host = request.client.host if request.client else "unknown"
-        key = f"{client_host}:{request.url.path}"
+        path = request.url.path
+        if self.known_paths is not None and path not in self.known_paths:
+            # All other paths share one limit, or every made-up path would have its own.
+            path = "other"
+        key = f"{client_host}:{path}"
         redis_result = await self._redis.increment_with_window(
             stable_key("rate", key), self.window_seconds
         )
@@ -171,8 +178,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         now = time.monotonic()
 
         with self._lock:
-            hits = self._hits[key]
             cutoff = now - self.window_seconds
+            if now >= self._next_cleanup:
+                self._next_cleanup = now + self.window_seconds
+                for old in [name for name, seen in self._hits.items() if seen[-1] <= cutoff]:
+                    del self._hits[old]
+            hits = self._hits[key]
             while hits and hits[0] <= cutoff:
                 hits.popleft()
 

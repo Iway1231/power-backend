@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.config import SETTINGS
+from app.main import create_app
 from app.middleware import RateLimitMiddleware, SecurityHeadersMiddleware
 
 
@@ -107,3 +109,41 @@ def test_api_key_middleware_reports_missing_required_configuration():
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "api_key_not_configured"
+
+
+def _status_codes(client, *paths):
+    return [client.get(path).status_code for path in paths]
+
+
+def test_unknown_paths_share_one_limit():
+    settings = SETTINGS.model_copy(update={"rate_limit_requests": 2, "redis_url": None})
+    client = TestClient(create_app(settings, start_background_refresh=False))
+
+    assert _status_codes(client, "/a", "/b", "/c", "/api/v1/d") == [404, 404, 429, 429]
+    # A known path keeps its own limit.
+    assert _status_codes(client, "/api/v1/operators", "/operators") == [200, 200]
+    assert _status_codes(client, "/api/v1/operators", "/api/v1/operators") == [200, 429]
+
+
+def test_every_api_path_has_its_own_limit():
+    application = create_app(SETTINGS, start_background_refresh=False)
+    known = next(
+        item.kwargs["known_paths"]
+        for item in application.user_middleware
+        if item.cls is RateLimitMiddleware
+    )
+
+    assert set(application.openapi()["paths"]) <= known
+
+
+def test_old_hits_are_forgotten(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr("app.middleware.time.monotonic", lambda: now)
+    limiter = RateLimitMiddleware(FastAPI(), requests=5, window_seconds=60)
+    client = TestClient(limiter)
+
+    _status_codes(client, "/a", "/b")
+    now += 61
+    _status_codes(client, "/c")
+
+    assert [key.split(":")[-1] for key in limiter._hits] == ["/c"]

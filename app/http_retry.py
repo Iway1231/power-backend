@@ -8,6 +8,8 @@ from collections.abc import Awaitable, Callable
 import httpx
 
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+# People wait for the answer, and a waiting request keeps its upstream slot.
+MAX_RETRY_DELAY_SECONDS = 10.0
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
@@ -45,6 +47,8 @@ async def get_with_retry(
 
         await response.aclose()
         delay = _retry_after_seconds(response)
-        await asyncio.sleep(delay if delay is not None else backoff_seconds * (2**attempt))
+        if delay is None:
+            delay = backoff_seconds * (2**attempt)
+        await asyncio.sleep(min(delay, MAX_RETRY_DELAY_SECONDS))
 
     raise RuntimeError("Retry loop ended unexpectedly")

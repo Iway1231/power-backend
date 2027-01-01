@@ -333,6 +333,8 @@ def find_loe_account(accounts: list[dict], building: str) -> Optional[dict]:
 
 def find_named_item(items: list[dict], query: str) -> Optional[dict]:
     normalized_query = normalize_name(query)
+    if not normalized_query:
+        return None
     for item in items:
         name = decode_mojibake(item.get("name"))
         if normalize_name(name) == normalized_query:
